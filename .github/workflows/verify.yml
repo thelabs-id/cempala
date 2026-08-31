@@ -14,6 +14,19 @@ name: verify
 #      binaries are built ONCE and then shipped to each runner, so what gets
 #      tested is the exact artifact that would be released — not a fresh
 #      per-platform build that happens to work.
+#
+# On the action versions: GitHub retired the Node 20 runtime, so the v4 pins
+# these carried were being forced onto Node 24 with a deprecation warning on
+# every run. They are now on majors that target Node 24 natively.
+#
+# upload-artifact and download-artifact are a PAIR and must be bumped
+# together. Point 2 above depends on it: the build job uploads the six
+# binaries and each smoke job downloads that same archive, so a mismatched
+# pair breaks the one guarantee this workflow exists to provide — that the
+# binary which was tested is the binary that ships. Their v7/v8 majors are
+# the matched set (v7 adds opt-in unzipped uploads, v8 skips decompressing
+# them and now FAILS on a digest mismatch rather than warning). We upload
+# zipped, which is still the default, so the pairing holds.
 
 on:
   push:
@@ -39,7 +52,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
@@ -59,7 +72,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The uninstaller suite compiles a real cempala to test against — the
       # script delegates its two delicate steps to the binary, so a stub
       # would prove almost nothing.
@@ -86,14 +99,14 @@ jobs:
     name: build all targets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
       - name: Cross-compile six targets + checksums
         run: bash scripts/build-all.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -131,8 +144,8 @@ jobs:
           # have confirmed it is available to this repo, and drop the ARM64
           # emulation fallback in scripts/install.ps1 at the same time.
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
