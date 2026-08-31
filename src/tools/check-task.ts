@@ -79,10 +79,25 @@ export function checkTask(db: DB, input: CheckTaskInput): Result<CheckTaskOutput
       // believe.
       const finalExitCode = settled.exitCode;
       const now = Date.now();
-      db.run(
+      const settledRow = db.run(
         `UPDATE tasks SET status = ?, exit_code = ?, result = ?, completed_at = ? WHERE id = ? AND status = 'running'`,
         [finalStatus, finalExitCode, finalResult, now, input.task_id],
       );
+      // The guard was already here; acting on it was not. Losing this CAS
+      // means somebody else — the agent's own `complete_task`, dispatch's
+      // in-wait branch, the reaper — reached a terminal state first, and
+      // returning our inference anyway would report a verdict the row does
+      // not hold. Re-read and answer with what is actually stored.
+      if (settledRow.changes === 0) {
+        // Selected with the same projection as the read above, so the
+        // shape a caller gets does not depend on which branch answered.
+        const winner = db.get<CheckTaskOutput>(
+          `SELECT id AS task_id, status, result, exit_code, started_at, completed_at, pid, output_file, via
+             FROM tasks WHERE id = ?`,
+          [input.task_id],
+        );
+        if (winner) return { ok: true, data: winner };
+      }
       return {
         ok: true,
         data: { ...row, status: finalStatus, exit_code: finalExitCode, result: finalResult, completed_at: now },

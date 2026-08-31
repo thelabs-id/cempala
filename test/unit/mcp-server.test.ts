@@ -372,6 +372,87 @@ describe("MCP server (end-to-end via stdio)", () => {
     // test advertises. 30s covers both reads plus server startup.
   }, 30_000);
 
+  test("pending work rides back to its assignee on the next tool result it asks for", async () => {
+    // The mailbox's announcement half, over the real wire. A task left for
+    // an agent used to be invisible to it: nothing in MCP lets a server
+    // interrupt an agent that is not currently asking it something, so the
+    // reply to a call that agent already made is the one moment we are
+    // certain to have its attention. `gemini` here stands for any MCP
+    // client that can join the mailbox but cannot be spawned — the case
+    // delivery can never cover.
+    const root = mkdtempSync(join(tmpdir(), "cempala-mcp-inbox-"));
+    const home = join(root, "home");
+    const workspace = join(home, "workspace");
+    const configDir = join(home, ".cempala");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(configDir, "outputs"), { recursive: true });
+    writeFileSync(join(configDir, "config.toml"), [
+      "[server]",
+      `db_path = ${JSON.stringify(join(configDir, "cempala.db"))}`,
+      `output_dir = ${JSON.stringify(join(configDir, "outputs"))}`,
+      "[trust]",
+      `home_root = ${JSON.stringify(home)}`,
+      "denylist = []",
+    ].join("\n"), "utf8");
+
+    const s = await startServer({ HOME: home, USERPROFILE: home });
+    try {
+      let requestId = 0;
+      const call = async (name: string, args: Record<string, unknown>) => {
+        requestId += 1;
+        await s.send({ jsonrpc: "2.0", id: requestId, method: "tools/call", params: { name, arguments: args } });
+        const response = await s.readOne();
+        expect(response?.id).toBe(requestId);
+        const body = ((response?.result as { content?: { text: string }[] })?.content?.[0]?.text) ?? "";
+        return JSON.parse(body) as { ok: boolean; data?: any; inbox?: any };
+      };
+
+      await s.send({
+        jsonrpc: "2.0", id: 100, method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "inbox", version: "0" } },
+      });
+      expect((await s.readOne())?.id).toBe(100);
+
+      // opencode leaves work for gemini, which cannot be spawned.
+      const created = await call("create_task", {
+        description: "look at the migration", created_by: "opencode",
+        assigned_to: "gemini", cwd: workspace,
+      });
+      expect(created.ok).toBe(true);
+      expect(created.data.delivery).toBe("queued");
+      expect(created.data.reason).toBe("agent_not_dispatchable");
+      // The creator is told nothing — this is not their work.
+      expect(created.inbox).toBeUndefined();
+
+      await call("send_message", { from_agent: "opencode", to_agent: "gemini", content: "task is waiting" });
+
+      // gemini calls an UNRELATED tool and finds out anyway. That is the
+      // whole mechanism: no daemon, no polling, no push.
+      const unrelated = await call("check_task", { task_id: created.data.task_id, agent_id: "gemini" });
+      expect(unrelated.inbox).toBeDefined();
+      expect(unrelated.inbox.agent).toBe("gemini");
+      expect(unrelated.inbox.pending_tasks).toBe(1);
+      expect(unrelated.inbox.unread_messages).toBe(1);
+      // Actionable over the wire, not just an id: an agent that cannot be
+      // spawned has no other way to learn what it is being asked to do.
+      expect(unrelated.inbox.tasks).toHaveLength(1);
+      expect(unrelated.inbox.tasks[0].task_id).toBe(created.data.task_id);
+      expect(unrelated.inbox.tasks[0].description).toBe("look at the migration");
+      expect(unrelated.inbox.tasks[0].created_by).toBe("opencode");
+      expect(unrelated.inbox.tasks[0].cwd).toBe(created.data.cwd);
+
+      // Once claimed, it stops being announced — it is no longer waiting.
+      expect((await call("claim_task", { task_id: created.data.task_id, agent_id: "gemini" })).ok).toBe(true);
+      const after = await call("check_messages", { agent_id: "gemini" });
+      expect(after.ok).toBe(true);
+      const quiet = await call("check_task", { task_id: created.data.task_id, agent_id: "gemini" });
+      expect(quiet.inbox).toBeUndefined();
+    } finally {
+      s.close();
+      await s.proc.exited;
+    }
+  }, 30_000);
+
   test("every MCP tool works together, including an OpenCode dispatch, and persists auditable state", async () => {
     // Give the spawned server a hermetic config, database, output directory
     // and trust root. The fake OpenCode executable speaks the real JSONL

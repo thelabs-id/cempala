@@ -3,16 +3,19 @@
 // FR-6: the synchronous "do this now and tell me the result" path.
 //
 // Flow:
-//   1. Insert a `tasks` row immediately (`via = "dispatch"`), then
-//      validate `cwd` against the trust boundary and `prompt`/expected
-//      command against the denylist:
-//        - denylist hit (path or prompt) → set `status = rejected`,
-//          return ok:true with the rejected descriptor. Nothing spawns.
+//   1. Judge the request FIRST (`classifyForExecution`) — the prompt against the
+//      denylist, then `cwd` against the trust boundary — and record a
+//      `tasks` row (`via = "dispatch"`) already carrying the verdict:
+//        - denylist hit (path or prompt) → row inserted `rejected`,
+//          return ok:false. Nothing spawns.
 //        - cwd outside the home directory and not covered by an
-//          approved_paths root → set `status = needs_approval`, return
+//          approved_paths root → row inserted `needs_approval`, return
 //          ok:true {status: "needs_approval", path, task_id}. Nothing
 //          spawns.
-//        - otherwise → set `status = running`, continue to step 2.
+//        - otherwise → row inserted `pending`, then moved to `running`
+//          by a guarded update, and step 2 follows.
+//      Judging before recording is what keeps an unchecked row from ever
+//      being visible: a `pending` row is claimable the instant it exists.
 //   2. Spawn the target CLI **detached**, stdout+stderr redirected to
 //      `output_file`. Set the child's cwd via Bun.spawn({ cwd }) (not via
 //      a CLI flag — there is deliberately one mechanism).
@@ -55,7 +58,13 @@ export interface DispatchInput {
 }
 
 export type DispatchOutput =
-  | { status: "completed"; result: string; exit_code: number; task_id: string; network_enforcement: NetworkEnforcement }
+  // `exit_code` is nullable on a COMPLETED task, not only a failed one: a
+  // row settled by the agent's own `complete_task` carries a verdict and
+  // no process status, because that tool records what the agent concluded
+  // rather than what its process did. Reporting 0 there would state an
+  // observation nobody made — and the process may still exit non-zero
+  // afterwards.
+  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement }
   | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement }
   | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement }
   // `reason` distinguishes the two needs_approval cases so the calling
@@ -171,55 +180,204 @@ export async function dispatch(
   // to 'running' (FR-15 timing is derived from started_at, so a row
   // that never spawned must not look like a started execution).
   const validatedCwd = canonicalize(input.cwd);
-  db.run(
-    `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', 'dispatch', ?)`,
-    [id, input.prompt, createdBy, input.target_agent, validatedCwd, createdAt],
+  // Judge FIRST, then record the row already carrying its verdict.
+  //
+  // The row is never visible in an unjudged state, because it does not
+  // exist in one — which is stronger than guarding the window, and avoids
+  // holding SQLite's single writer lock across the filesystem work policy
+  // does. See `classifyForExecution`. Every outcome is still a recorded
+  // row (G2): a rejection is inserted as `rejected`, not dropped.
+  const verdict = classifyForExecution(db, cfg, {
+    taskId: id,
+    target_agent: input.target_agent,
+    prompt: input.prompt,
+    validatedCwd,
+    allowNetwork,
+    allowedTools: input.allowed_tools,
+  });
+
+  const record = (status: string, result: string | null, completed: boolean) =>
+    db.run(
+      `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?)`,
+      [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
+       completed ? Date.now() : null],
+    );
+
+  if (verdict.kind === "rejected") {
+    record("rejected", verdict.record, true);
+    return { ok: false, error: verdict.error, code: verdict.code };
+  }
+  if (verdict.kind === "needs_approval") {
+    record("needs_approval", null, false);
+    return {
+      ok: true,
+      data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
+    };
+  }
+  record("pending", null, false);
+  return verdict.run(
+    clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );
+}
 
-  // Validation order matters. Prompt denylist FIRST — if the prompt is
-  // obviously unsafe, there's no point asking the user to approve a path
-  // for it. Asking would also create a misleading approval for an unsafe
-  // request (the user approves the path, the prompt is then denied, the
-  // approval now sits in the DB ungrounded).
-  const promptPattern = matchPromptDenylist(input.prompt, cfg.dispatch.denylist.patterns);
-  if (promptPattern) {
-    db.run(
-      `UPDATE tasks SET status = 'rejected', result = ?, completed_at = ? WHERE id = ?`,
-      [`denied by prompt denylist: ${promptPattern}`, Date.now(), id],
-    );
+
+/**
+ * The row as it actually stands, for a caller that just lost a race.
+ *
+ * There is one rule here and it is the whole point: after a guarded update
+ * reports zero changes, the answer is READ, never inferred. A path that
+ * loses the CAS and then reports what it would have written describes a
+ * task that does not exist — two callers give two accounts of one row, and
+ * the account that never touched the database wins the argument. Nullable
+ * columns are passed through as they are found, because substituting a
+ * local guess for a stored NULL is that same invention in miniature.
+ *
+ * Shared by every settle path so they cannot disagree about what losing
+ * means — the same reason `reconcileOutcome` is shared.
+ */
+export function readSettledRow(
+  db: DB,
+  taskId: string,
+  network_enforcement: NetworkEnforcement,
+): Result<DispatchOutput> {
+  const row = db.get<{ status: string; result: string | null; exit_code: number | null }>(
+    `SELECT status, result, exit_code FROM tasks WHERE id = ?`, [taskId],
+  );
+  if (!row) {
+    return { ok: false, error: `task ${taskId} disappeared while it was being settled`, code: "not_found" };
+  }
+  // Still open (claimed, needs_approval, pending): the row is somebody
+  // else's business now, and reporting it as a finished dispatch would be
+  // the invention this function exists to prevent.
+  if (row.status !== "completed" && row.status !== "failed") {
     return {
       ok: false,
-      error: `prompt matches denylist pattern (${promptPattern}); dispatch rejected`,
-      code: "denylist_prompt",
+      error: `task ${taskId} is in status '${row.status}' and was not settled by this run`,
+      code: "invalid_state",
     };
   }
+  return {
+    ok: true,
+    data: {
+      status: row.status === "completed" ? "completed" : "failed",
+      result: row.result ?? "",
+      // As stored, NULL included. See the note on DispatchOutput.
+      exit_code: row.exit_code,
+      task_id: taskId,
+      network_enforcement,
+    },
+  };
+}
 
-  // Cwd-aware absolute-path check for `.env*` outside the cwd. Done
-  // before the path trust boundary so an obviously malicious prompt
-  // fails fast. (The `..` / `~` cases are caught by
-  // `matchPromptDenylist` above; this handles the absolute-path case
-  // where the text alone can't tell in-cwd from out-of-cwd.)
-  const absEnvHit = matchAbsolutePathDenylist(input.prompt, validatedCwd);
-  if (absEnvHit) {
-    db.run(
-      `UPDATE tasks SET status = 'rejected', result = ?, completed_at = ? WHERE id = ?`,
-      [`denied by prompt denylist: absolute .env* outside cwd: ${absEnvHit}`, Date.now(), id],
-    );
-    return {
-      ok: false,
-      error: `prompt targets .env* outside the task cwd (${absEnvHit}); dispatch rejected`,
-      code: "denylist_prompt",
-    };
-  }
+/**
+ * The prompt half of the policy, as a standalone check.
+ *
+ * Exported because ORDER is part of the guarantee, not just the checks.
+ * `executeTaskRow` runs the prompt rules before the trust boundary so an
+ * unsafe request is refused outright instead of first asking the user to
+ * approve a path for it — an approval that would then sit in the database
+ * grounded in nothing. `create_task` evaluates the trust boundary itself,
+ * earlier, so without this it would ask for that approval before the
+ * prompt was ever examined: the same misleading escalation, reachable
+ * through the mailbox instead of through dispatch.
+ *
+ * Returns the offending pattern (or a description of it), or null.
+ */
+export function checkPromptPolicy(
+  cfg: AppConfig,
+  prompt: string,
+  validatedCwd: string,
+): string | null {
+  const pattern = matchPromptDenylist(prompt, cfg.dispatch.denylist.patterns);
+  if (pattern) return `denied by prompt denylist: ${pattern}`;
+  const absEnvHit = matchAbsolutePathDenylist(prompt, validatedCwd);
+  if (absEnvHit) return `denied by prompt denylist: absolute .env* outside cwd: ${absEnvHit}`;
+  return null;
+}
 
-  // Then path trust boundary. We validate the cwd's canonical form
-  // (which resolves a relative path against homedir()) and use the SAME
-  // canonical path for spawning. Validating against one location and
-  // spawning against another would let `cwd: "."` (validated as the home
-  // directory via homedir()-relative resolution) actually spawn the
-  // child in whatever the server's own process cwd is — possibly a
-  // project outside the home boundary.
+/** Policy verdict for work that will only ever be recorded. */
+export type RecordVerdict =
+  | { kind: "allowed" }
+  | { kind: "rejected"; error: string; code: string; /** Text for the row's `result`. */ record: string }
+  | { kind: "needs_approval"; reason: "outside_home" | "ancestor_of_denylist" };
+
+/**
+ * Policy verdict for work that will be RUN — and, when allowed, the only
+ * way to run it.
+ *
+ * There is no general-purpose "spawn this row" function to call instead,
+ * and that is the point. A caller holding one can classify a safe prompt
+ * and start a different one; nothing in the database would notice, because
+ * a `pending` row carries no record of what was approved. Handing back a
+ * closure over the exact judged work makes that unexpressible rather than
+ * merely discouraged.
+ *
+ * `run` takes no task id either. It is bound to the ONE row the
+ * classification named, so a closure cannot be pointed at another task —
+ * which would run approved work while recording its lifecycle, output and
+ * exit status against a row whose description, target and cwd say
+ * something else entirely. That is an audit-trail forgery (G2), reachable
+ * without ever defeating a policy check.
+ */
+export type ExecutableVerdict =
+  | {
+      kind: "allowed";
+      run: (waitSeconds: number) => Promise<Result<DispatchOutput>>;
+      /**
+       * What network restriction the judged argv actually imposes (FR-13).
+       * Exposed on the verdict so a caller that spawns without waiting —
+       * the mailbox — can still report it. A handoff that starts an agent
+       * without saying what was enforced is the same silence
+       * `not_enforceable` exists to break: for Antigravity, `false` cannot
+       * be enforced at all, and the caller has to be told so.
+       */
+      network_enforcement: NetworkEnforcement;
+    }
+  | { kind: "rejected"; error: string; code: string; record: string }
+  | { kind: "needs_approval"; reason: "outside_home" | "ancestor_of_denylist" };
+
+/**
+ * Everything needed to START the judged work, fixed at the moment it was
+ * judged. Nothing here is read from live config again, so a capability
+ * cannot be handed out against one command line and invoked against
+ * another.
+ */
+interface ExecutionPlan {
+  taskId: string;
+  validatedCwd: string;
+  argv: string[];
+  env: Record<string, string>;
+  network_enforcement: NetworkEnforcement;
+  outputDir: string;
+  maxWaitSeconds: number;
+  defaultWaitSeconds: number;
+}
+
+/** What policy needs to judge runnable work, and what running it needs. */
+export interface ExecutableTaskParams {
+  /** The row this work is bound to. Must already have an id. */
+  taskId: string;
+  target_agent: AgentId;
+  prompt: string;
+  /** The CANONICAL cwd — judged, recorded, and spawned in. */
+  validatedCwd: string;
+  allowNetwork: boolean;
+  allowedTools?: string[] | null;
+  extraEnv?: Record<string, string>;
+}
+
+/**
+ * The path half of the policy. Shared so the two entry points below cannot
+ * drift about what a cwd is allowed to be.
+ *
+ * Reads `approved_paths` and canonicalizes paths (`realpath`/`stat`), so it
+ * must run OUTSIDE a transaction: SQLite has one writer, and holding that
+ * lock across a filesystem call on a slow network or FUSE mount outlasts
+ * the busy timeout and fails other agents' servers with "database is
+ * locked".
+ */
+function evaluatePath(db: DB, cfg: AppConfig, validatedCwd: string): RecordVerdict {
   const pathDenylist = effectivePathDenylist(cfg.trust.denylist);
   const approvedRoots = db.all<{ path: string }>(`SELECT path FROM approved_paths`).map((r) => r.path);
   const verdict = evaluateTrustBoundary({
@@ -229,51 +387,261 @@ export async function dispatch(
     homeRoot: cfg.trust.home_root,
   });
   if (verdict.kind === "denied") {
-    db.run(
-      `UPDATE tasks SET status = 'rejected', result = ?, completed_at = ? WHERE id = ?`,
-      [`denied by denylist: ${verdict.root}`, Date.now(), id],
-    );
-    // FR-9: denylist hits are real rejections, not successes. The
-    // task row is still recorded (G2 audit trail) but the outer result
-    // is ok: false so the calling agent treats it as an error.
+    // FR-9: denylist hits are real rejections, not successes. The row is
+    // still recorded (G2 audit trail) but the outer result is ok:false so
+    // the calling agent treats it as an error.
+    return {
+      kind: "rejected",
+      error: `cwd is on the denylist (${verdict.root}); rejected`,
+      code: "denylist",
+      record: `denied by denylist: ${verdict.root}`,
+    };
+  }
+  if (verdict.kind === "needs_approval") return { kind: "needs_approval", reason: verdict.reason };
+  return { kind: "allowed" };
+}
+
+/**
+ * Judge work that will only be RECORDED — a task filed for an agent
+ * cempala cannot spawn, or one the caller asked not to deliver.
+ *
+ * Deliberately returns a verdict with no `run`: "may be recorded" and "may
+ * be executed" are different questions, and a single function answering
+ * both with a flag hands an executable capability to the branch that
+ * skipped the prompt rules. Separating them means the type system, not a
+ * reviewer, is what stops that.
+ *
+ * The prompt rules are not applied here because they govern what cempala
+ * RUNS, and nothing here runs.
+ */
+export function classifyForRecord(db: DB, cfg: AppConfig, validatedCwd: string): RecordVerdict {
+  return evaluatePath(db, cfg, validatedCwd);
+}
+
+/**
+ * Judge work that WILL be run, and hand back the bound means of running it.
+ *
+ * Called BEFORE the row's INSERT (see `dispatch`), so no unjudged row is
+ * ever visible: a `pending` row is claimable the instant it exists.
+ */
+export function classifyForExecution(
+  db: DB,
+  cfg: AppConfig,
+  p: ExecutableTaskParams,
+): ExecutableVerdict {
+  // Validation order matters. Prompt rules FIRST — if the prompt is
+  // obviously unsafe, there is no point asking the user to approve a path
+  // for it. Asking would also create a misleading approval for an unsafe
+  // request (the user approves the path, the prompt is then denied, and
+  // the approval sits in the DB grounded in nothing). Unconditional here:
+  // everything this function judges can be spawned.
+  const denied = checkPromptPolicy(cfg, p.prompt, p.validatedCwd);
+  if (denied) {
+    return { kind: "rejected", error: `${denied}; rejected`, code: "denylist_prompt", record: denied };
+  }
+
+  const path = evaluatePath(db, cfg, p.validatedCwd);
+  if (path.kind !== "allowed") return path;
+
+  // Snapshot, not a reference. `p` belongs to the caller and stays
+  // mutable after this returns; closing over it would let a caller be
+  // judged on one prompt, tool list or environment and then run another
+  // by assigning to the object it already handed us. Strings and booleans
+  // copy by value; the array and the record are copied explicitly.
+  //
+  // The ARGV is resolved here too, not at run time. `cfg` is a live object
+  // as well, and `cfg.agents[target].exec_command` is what actually
+  // becomes the command line — so resolving later would leave the judged
+  // work and the executed work one assignment apart, which is the same
+  // hole as an aliased prompt wearing different clothes. Resolving now
+  // fixes the flags, the environment and the network label at the moment
+  // the decision is made.
+  const resolved = resolveAgentArgv(
+    cfg, p.target_agent, p.prompt, p.validatedCwd, p.allowNetwork,
+    Array.isArray(p.allowedTools) ? [...p.allowedTools] : p.allowedTools,
+  );
+  const plan: ExecutionPlan = {
+    taskId: p.taskId,
+    validatedCwd: p.validatedCwd,
+    argv: [...resolved.argv],
+    // EXTRAS FIRST, resolver last — later keys win, so the resolver's env
+    // survives a collision. The extras are cempala's own bookkeeping (the
+    // delivery-depth marker); letting them land on top would let a
+    // caller-influenced value displace an agent's resolved runtime policy,
+    // which for OpenCode is the permission set itself
+    // (OPENCODE_CONFIG_CONTENT).
+    env: { ...(p.extraEnv ?? {}), ...(resolved.env ?? {}) },
+    network_enforcement: resolved.network_enforcement,
+    outputDir: cfg.server.output_dir,
+    maxWaitSeconds: cfg.dispatch.max_wait_seconds,
+    defaultWaitSeconds: cfg.dispatch.default_wait_seconds,
+  };
+
+  return {
+    kind: "allowed",
+    network_enforcement: plan.network_enforcement,
+    run: (waitSeconds) => runTaskRow(db, { ...plan, waitSeconds }),
+  };
+}
+
+/**
+ * Classify and run a task row that already exists and is still `pending`.
+ *
+ * The convenience form, for a recorded row being started later — delivery
+ * of a queued task, or a test. Callers that are CREATING the row should
+ * classify first and insert the verdict with it (see `dispatch`), so no
+ * unjudged row is ever visible.
+ */
+export async function executeTaskRow(
+  db: DB,
+  cfg: AppConfig,
+  p: ExecuteTaskRowParams,
+): Promise<Result<DispatchOutput>> {
+  // The row must exist and still be claimable BEFORE we judge it. Without
+  // this, the branches below report a verdict onto nothing: their guarded
+  // updates match no row, and the caller is told "rejected" while the
+  // database holds a claimed, running or already-finished task.
+  const row = db.get<{ status: string; cwd: string; assigned_to: string | null }>(
+    `SELECT status, cwd, assigned_to FROM tasks WHERE id = ?`, [p.taskId],
+  );
+  if (!row) return { ok: false, error: `task ${p.taskId} not found`, code: "not_found" };
+  if (row.status !== "pending") {
     return {
       ok: false,
-      error: `cwd is on the denylist (${verdict.root}); dispatch rejected`,
-      code: "denylist",
+      error: `task ${p.taskId} is in status '${row.status}' and cannot be started`,
+      code: "invalid_state",
     };
+  }
+  // The judged cwd has to be the row's own. Otherwise this runs work
+  // approved for one location while the audit row says another.
+  if (row.cwd !== p.validatedCwd) {
+    return {
+      ok: false,
+      error: `cwd ${JSON.stringify(p.validatedCwd)} does not match task ${p.taskId} (${JSON.stringify(row.cwd)})`,
+      code: "invalid_input",
+    };
+  }
+  // And the agent has to be the one the row was assigned to. A row that
+  // says "codex, description A" must not be run as Claude with prompt B:
+  // the work would be genuinely policy-checked and the audit trail would
+  // still describe something that never happened. (`assigned_to` null
+  // means the row named nobody, so there is nothing to contradict.)
+  if (row.assigned_to !== null && row.assigned_to !== p.target_agent) {
+    return {
+      ok: false,
+      error: `task ${p.taskId} is assigned to '${row.assigned_to}', not '${p.target_agent}'`,
+      code: "invalid_input",
+    };
+  }
+
+  const verdict = classifyForExecution(db, cfg, p);
+
+  /** Write a verdict onto the row, or report who took it from us. */
+  const settle = (sql: string, params: unknown[]): Result<DispatchOutput> | null => {
+    const r = db.run(sql, params as never);
+    if (r.changes > 0) return null;
+    const now = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [p.taskId]);
+    return {
+      ok: false,
+      error: `task ${p.taskId} is in status '${now?.status ?? "unknown"}' and was not classified by this call`,
+      code: "invalid_state",
+    };
+  };
+
+  if (verdict.kind === "rejected") {
+    const lost = settle(
+      `UPDATE tasks SET status = 'rejected', result = ?, completed_at = ?
+        WHERE id = ? AND status = 'pending'`,
+      [verdict.record, Date.now(), p.taskId],
+    );
+    return lost ?? { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
-    db.run(`UPDATE tasks SET status = 'needs_approval' WHERE id = ?`, [id]);
-    return {
+    const lost = settle(
+      `UPDATE tasks SET status = 'needs_approval' WHERE id = ? AND status = 'pending'`,
+      [p.taskId],
+    );
+    return lost ?? {
       ok: true,
-      // Pass through the verdict's reason so the caller can tell
-      // "approve this path" from "narrow the cwd" (FR-11b is
-      // structurally `needs_approval`, but the escalation path
-      // differs by case).
-      data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
+      data: { status: "needs_approval", path: p.validatedCwd, task_id: p.taskId, reason: verdict.reason },
     };
   }
+  return verdict.run(p.waitSeconds);
+}
 
-  // (allow_network is already validated and resolved to a boolean
-  // above, before the row insert; the resolved value is reused here.)
-  // `validatedCwd` — not `input.cwd`. The argv must be anchored to the same
-  // canonical path we validated and spawn in; agy takes its workspace from
-  // the argv rather than from the process cwd, so passing the raw input
-  // here would let a relative or tilde form reach the agent unresolved.
-  const resolved = resolveAgentArgv(cfg, input.target_agent, input.prompt, validatedCwd, allowNetwork, input.allowed_tools);
+/** What `executeTaskRow` needs to run an already-recorded task row. */
+export interface ExecuteTaskRowParams {
+  /** An existing `tasks` row, already inserted by the caller. */
+  taskId: string;
+  target_agent: AgentId;
+  prompt: string;
+  /** The CANONICAL cwd — validated and spawned in, never the raw input. */
+  validatedCwd: string;
+  allowNetwork: boolean;
+  allowedTools?: string[] | null;
+  /** Clamped again inside, so no caller can widen the FR-15 ceiling. */
+  waitSeconds: number;
+  /**
+   * Extra environment for the child, layered over what the agent resolver
+   * already sets. Used to carry the mailbox's delivery-depth marker down
+   * to the cempala the spawned agent will itself start.
+   */
+  extraEnv?: Record<string, string>;
+}
+
+
+/**
+ * Spawn and follow a row whose policy verdict is already `allowed`.
+ *
+ * Separate from classification because the two have different atomicity
+ * needs: the verdict must be written in the same transaction as the row it
+ * judges, while the spawn must NOT hold a write lock for the length of an
+ * agent run.
+ */
+async function runTaskRow(
+  db: DB,
+  p: ExecutionPlan & { waitSeconds: number },
+): Promise<Result<DispatchOutput>> {
+  const id = p.taskId;
+  const validatedCwd = p.validatedCwd;
+  // No `cfg` here on purpose: everything this function acts on was fixed
+  // when the work was judged. Reading live config again is what let a
+  // judged capability execute a different command line.
+  const resolved = { argv: p.argv, env: p.env, network_enforcement: p.network_enforcement };
 
   // Make sure the output dir exists, then make the output file path.
-  const outDir = cfg.server.output_dir;
+  const outDir = p.outputDir;
   if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
   const outFile = makeOutputFile(outDir, id);
 
   // Update row to 'running' BEFORE spawning, so an immediate check_task
   // can find it in the right state even if the spawn throws.
+  //
+  // Guarded on 'pending', because a mailbox row is VISIBLE before it runs.
+  // A dispatch row goes from insert to here with nobody able to see it in
+  // between, but a delivered task was assigned first and announced to its
+  // assignee — so `claim_task` can legitimately land in that window. Taking
+  // the row anyway would run work somebody else had already picked up, and
+  // leave them holding a claim on a task that was never theirs.
   const startedAt = Date.now();
-  db.run(
-    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ? WHERE id = ?`,
-    [startedAt, outFile, id],
+  // `cwd` is pinned as well as the status. The row's location was checked
+  // against policy before this point, and between that check and this
+  // write another connection could have changed it — starting anyway
+  // would run in the approved directory while the audit row named a
+  // different one.
+  const started = db.run(
+    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?
+      WHERE id = ? AND status = 'pending' AND cwd = ?`,
+    [startedAt, outFile, id, validatedCwd],
   );
+  if (started.changes === 0) {
+    const claimed = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
+    return {
+      ok: false,
+      error: `task ${id} is in status '${claimed?.status ?? "unknown"}' and cannot be started`,
+      code: "invalid_state",
+    };
+  }
 
   let handle;
   try {
@@ -281,14 +649,22 @@ export async function dispatch(
       argv: resolved.argv,
       cwd: validatedCwd, // use the same path we validated, not the raw input
       outputFile: outFile,
+      // Merged when the plan was built, resolver policy last — see
+      // `classifyForExecution`.
       env: resolved.env,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    db.run(
-      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ? WHERE id = ?`,
+    const failed = db.run(
+      // 'running' guard for the same reason as the branches below: this row
+      // has been publicly visible since it was assigned, so it must not be
+      // stamped over a terminal state somebody else already wrote.
+      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ?
+        WHERE id = ? AND status = 'running'`,
       [`spawn failed: ${msg}`, -1, Date.now(), id],
     );
+    // Lost the row while we were failing to start it: report what it holds.
+    if (failed.changes === 0) return readSettledRow(db, id, resolved.network_enforcement);
     return {
       ok: true,
       data: { status: "failed", result: `spawn failed: ${msg}`, exit_code: -1, task_id: id, network_enforcement: resolved.network_enforcement },
@@ -298,7 +674,10 @@ export async function dispatch(
 
   // Step 3: bounded wait. We do NOT kill on timeout — the child keeps
   // running and `check_task` is the only path to its eventual result.
-  const waitSeconds = clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds);
+  // Clamped again, not trusted from the caller: `dispatch` already
+  // clamped, but delivery is a second entry point and the FR-15 ceiling
+  // must not depend on which one you came through.
+  const waitSeconds = clampWait(p.waitSeconds, p.defaultWaitSeconds, p.maxWaitSeconds);
   const deadline = Date.now() + waitSeconds * 1000;
 
   const outcome = await waitForExit(handle, deadline);
@@ -320,10 +699,21 @@ export async function dispatch(
       readStderr: () => readOutputFile(handle.stderrFile),
     });
     const finalStatus = ok ? "completed" : "failed";
-    db.run(
-      `UPDATE tasks SET status = ?, result = ?, exit_code = ?, completed_at = ? WHERE id = ?`,
+    // Guarded on 'running', exactly as the background and orphan paths
+    // already are. Without it this branch is the one place that overwrites
+    // an agent's OWN verdict: a delivered agent that calls `complete_task`
+    // and then exits inside the wait would have its result replaced by
+    // whatever we inferred from its stdout, moments later. The three
+    // reconciliation paths must lose to a deliberate `complete_task` for
+    // the same reason they lose to each other — the first writer to reach
+    // a terminal state owns the row.
+    const settled = db.run(
+      `UPDATE tasks SET status = ?, result = ?, exit_code = ?, completed_at = ?
+        WHERE id = ? AND status = 'running'`,
       [finalStatus, finalResult, exitCode, Date.now(), id],
     );
+    // Someone else settled it first — report THEIR row, exactly as stored.
+    if (settled.changes === 0) return readSettledRow(db, id, resolved.network_enforcement);
     return {
       ok: true,
       data: {
@@ -345,6 +735,17 @@ export async function dispatch(
   // minutes later stays "running" in the DB until the reaper sweeps
   // it as a generic failure, even though it actually completed.
   scheduleBackgroundReconcile(db, id, handle, outFile);
+
+  // The process outliving the wait does not prove the TASK is unfinished.
+  // An agent can call `complete_task` with its verdict and then keep its
+  // process alive — tidying up, or simply slow to exit — and this branch
+  // reaches no CAS on its way out, so it would report `running` over a row
+  // that already said `completed`. Every other settle path defers to a
+  // terminal state; this one has to as well.
+  const current = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
+  if (current && current.status !== "running") {
+    return readSettledRow(db, id, resolved.network_enforcement);
+  }
 
   return {
     ok: true,

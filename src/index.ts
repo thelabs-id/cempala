@@ -24,6 +24,7 @@ import { completeTask } from "./tools/complete-task.ts";
 import { dispatch } from "./tools/dispatch.ts";
 import { checkTask } from "./tools/check-task.ts";
 import { approvePath } from "./tools/approve-path.ts";
+import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks } from "./reaper.ts";
 import { appendAudit } from "./audit.ts";
 
@@ -231,6 +232,20 @@ const server = new Server(
   },
 );
 
+/**
+ * Shared description for the optional caller-identity field on the tools
+ * that would otherwise have none.
+ *
+ * `check_task` and `complete_task` are about a task, not about who is
+ * asking — so neither carried a caller id, and neither could be told what
+ * else was waiting for that caller. Since polling `check_task` is exactly
+ * what an agent does while it waits on other work, those were the worst
+ * two tools to stay silent on. The field is optional and unused by the
+ * tool itself; it only lets the server address the `inbox` back.
+ */
+const CALLER_ID_DESCRIPTION =
+  "Optional: who is calling. Not used by this tool — it only lets the reply carry your `inbox` (tasks assigned to you and unread messages).";
+
 const TOOL_DEFS = [
   tool("send_message", "Write a row to the messages table. No side effects beyond storage.", {
     type: "object",
@@ -256,13 +271,14 @@ const TOOL_DEFS = [
     },
     required: ["agent_id"],
   }),
-  tool("create_task", "Create a mailbox task row; validates cwd against the trust boundary.", {
+  tool("create_task", "Hand a task to another agent: records it, then runs the assignee in the background and returns immediately. Collect the outcome with check_task. The result's `delivery` says whether the assignee was actually started (`dispatched`) or the task was only recorded (`queued`, with a reason).", {
     type: "object",
     properties: {
       description: { type: "string" },
       created_by: { type: "string" },
-      assigned_to: { type: ["string", "null"] },
+      assigned_to: { type: ["string", "null"], description: "Agent to hand the work to. One of claude, codex, antigravity, opencode is run in the background; any other id is recorded and surfaced to that agent through the `inbox` on its own tool results." },
       cwd: { type: "string" },
+      deliver: { type: ["boolean", "null"], description: "Default true. Set false to record the task without running anyone, leaving it for a manual claim_task." },
     },
     required: ["description", "created_by", "cwd"],
   }),
@@ -280,6 +296,7 @@ const TOOL_DEFS = [
       task_id: { type: "string" },
       result: { type: "string", description: "Required per FR-5. Use a non-empty string; 'no output' or similar is fine when the agent returned nothing." },
       status: { type: "string", enum: ["completed", "failed"] },
+      agent_id: { type: ["string", "null"], description: CALLER_ID_DESCRIPTION },
     },
     required: ["task_id", "result", "status"],
   }),
@@ -302,6 +319,7 @@ const TOOL_DEFS = [
     type: "object",
     properties: {
       task_id: { type: "string" },
+      agent_id: { type: ["string", "null"], description: CALLER_ID_DESCRIPTION },
     },
     required: ["task_id"],
   }),
@@ -427,6 +445,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   // The tool has settled either way; from here on the response races the
   // heartbeat only as noise, so stop it before the bookkeeping below.
   heartbeat.stop();
+
+  // Tell the caller what is waiting for it (see tools/inbox.ts). This is
+  // the mailbox's announcement half: nothing in MCP lets a server reach an
+  // agent that is not currently asking it something, so the reply to a
+  // call the agent already made is the one moment we are certain to have
+  // its attention. Attached to every tool, not just the mailbox ones —
+  // an agent that only ever dispatches should still find out that someone
+  // left work for it.
+  //
+  // Never allowed to break the call it rides on: a summary is a courtesy,
+  // and a failed courtesy must not turn a successful tool into an error.
+  let inbox: unknown;
+  try {
+    const caller = extractAgent(args);
+    if (caller) inbox = summarizeInbox(db, caller) ?? undefined;
+  } catch { /* a missing summary is invisible; a thrown one is not */ }
+
   // Run the reaper (FR-17) on every tool call.
   try { sweepStaleTasks(db); } catch { /* never fail a tool on reaper errors */ }
   appendAudit(db, {
@@ -445,12 +480,28 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   // invalid-state errors are indistinguishable from successful results
   // to a strict client. We keep the structured JSON body intact so
   // non-strict clients (and our own tests) can still consume it.
+  // `inbox` sits BESIDE the tool's own payload rather than inside `data`,
+  // so `ok`, `data`, `error` and `code` keep their exact meanings and a
+  // client reading those reads what it always did. It IS a new top-level
+  // key, though: an envelope change, not a no-op, and a strict decoder
+  // that rejects unknown fields would notice. Omitted entirely when there
+  // is nothing waiting, so its presence is the signal — and, incidentally,
+  // so most calls are unchanged byte for byte.
+  //
+  // Identity here is whatever the caller said it was, which is the same
+  // trust `check_messages` already extends (any agent may read any other's
+  // messages by naming it). That is the local, cooperative model cempala
+  // is built on; it is NOT privacy, and this field should not be described
+  // as though it were.
+  const body =
+    inbox && result && typeof result === "object" ? { ...(result as object), inbox } : result;
+
   return {
     isError: !ok,
     content: [
       {
         type: "text",
-        text: JSON.stringify(result, null, 2),
+        text: JSON.stringify(body, null, 2),
       },
     ],
   };
