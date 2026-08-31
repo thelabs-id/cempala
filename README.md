@@ -50,6 +50,8 @@ Every valid `dispatch` writes a task row before any policy check runs, so the sy
 
 For OpenCode, these directions are independent. The installer registers Cempala as an MCP server when the `opencode` CLI is on `PATH`, which is what lets **OpenCode call Cempala**; for **Cempala to dispatch work to OpenCode**, that CLI also needs a working provider configured. Either direction works without the other.
 
+**Long dispatches survive the caller's own MCP timeout.** A `dispatch` may legitimately wait up to 600 seconds, but MCP clients time out tool calls on their own clock — 60 seconds by default in the MCP SDK, which OpenCode inherits unless a per-server `timeout` is configured. Without countermeasures the handoff dies invisibly: Cempala runs the target agent to completion and records the result, while the caller gave up minutes earlier and reports the dispatch as non-responsive. So whenever a caller sends a `progressToken` with the tool call (OpenCode sends one on every call), Cempala emits a `notifications/progress` heartbeat every 10 seconds until the tool returns, and clients that reset their timeout on progress — OpenCode enables `resetTimeoutOnProgress` for all MCP calls — keep the request alive for as long as the work honestly continues. Callers that send no token keep their own timeout policy; for those, ask for a short `wait_seconds` and poll `check_task`.
+
 ## Highlights
 
 - **Instant handoff.** Delegate now, get the result back in the same reply.
@@ -84,6 +86,8 @@ opencode run "reply with OK"
 ```
 
 If any of them prints an authentication or provider error instead of `OK`, refresh that CLI's sign-in or provider configuration and re-run the check. Credentials expire periodically, so it's worth re-checking whenever handoffs to one agent suddenly start failing: a `dispatch` result of `status: "failed"` carrying a `401` is almost always this, not a Cempala problem. An unauthenticated `agy` is distinctive: it waits 60 seconds for a sign-in that a headless dispatch can never complete, then returns `authentication failed or timed out`.
+
+One failure that is *not* an agent problem: a dispatch that "never comes back" even though `check_task` (or the `tasks` table) shows it `completed`. That is the calling client's own MCP request timeout expiring mid-dispatch, and it is what the progress heartbeat in [How it works](#how-it-works) exists to prevent — if you see it, you are running a Cempala that predates the heartbeat, or a caller that neither sends a progress token nor honors progress resets. Upgrade Cempala first; failing that, dispatch with a short `wait_seconds` and poll `check_task`.
 
 ## Install
 
@@ -150,6 +154,8 @@ which leaves this in `~/.config/opencode/opencode.jsonc` (or in an `opencode.jso
 Run that command yourself if you install the `opencode` CLI later, using the exact executable path the installer printed — normally `~/.cempala/bin/cempala`, or `%USERPROFILE%\.cempala\bin\cempala.exe` on Windows. A project-root `opencode.json` works too if you want Cempala in one project rather than globally; the installer only ever touches the global file.
 
 Letting `opencode mcp add` do the writing is deliberate: OpenCode's config is JSONC, and its own CLI is the thing that knows how to add an entry without discarding your comments or reformatting the rest. Uninstalling has to edit that file directly — OpenCode ships no `mcp remove` — so it cuts out the one entry and copies every other byte through unchanged.
+
+**No `timeout` field is needed in that entry.** OpenCode times out MCP tool calls after 60 seconds by default — far short of the 600 seconds a `dispatch` may legitimately wait — but it also resets that clock every time the server reports progress, and Cempala heartbeats a progress notification every 10 seconds for exactly this reason (see [How it works](#how-it-works)). If you run an OpenCode old enough to predate progress-token/`onprogress` support (the SDK only sends a token when that hook is present, so without it the heartbeat never starts) and long dispatches still come back as client-side timeouts while `check_task` shows them `completed`, add `"timeout": 630000` to the `cempala` entry above — `opencode mcp add` has no flag for it, so that one field has to be edited in by hand.
 
 To send work *to* OpenCode, no MCP entry is needed: install the `opencode` CLI, configure a working provider, then dispatch with `target_agent: "opencode"`. Cempala runs `opencode run --format json`, retains its JSONL output with the task, and returns the final response. The default model comes from your OpenCode configuration; set `[agents.opencode].model` in Cempala's config when a dispatch must use a specific configured provider/model.
 

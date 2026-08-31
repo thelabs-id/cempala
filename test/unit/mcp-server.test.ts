@@ -252,6 +252,126 @@ describe("MCP server (end-to-end via stdio)", () => {
     } finally { s.close(); }
   });
 
+  test("a tools/call carrying a progressToken receives heartbeat notifications while dispatch waits", async () => {
+    // The client-timeout regression: MCP clients time out tool calls on
+    // their own clock (60s by default in the SDK; OpenCode inherits it),
+    // far below dispatch's 600s ceiling — so a long dispatch completed
+    // server-side while the caller had already given up. The fix is the
+    // protocol's own: a client that sends a progressToken gets periodic
+    // `notifications/progress` heartbeats, which reset its timeout
+    // (`resetTimeoutOnProgress`). This test drives the real stdio surface:
+    // a dispatch against a deliberately slow fake agent must produce at
+    // least one heartbeat BEFORE the response, and a call without a token
+    // must produce none.
+    const root = mkdtempSync(join(tmpdir(), "cempala-mcp-heartbeat-"));
+    const home = join(root, "home");
+    const workspace = join(home, "workspace");
+    const configDir = join(home, ".cempala");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(configDir, "outputs"), { recursive: true });
+    // Sleeps long enough for several 100ms heartbeats, then speaks the real
+    // OpenCode JSONL event shape so the dispatch parses as completed.
+    const slowOpenCode =
+      'await new Promise(r=>setTimeout(r,700)); process.stdout.write(JSON.stringify({type:"text",part:{type:"text",text:"HEARTBEAT_OK"}})+"\\n")';
+    writeFileSync(join(configDir, "config.toml"), [
+      "[server]",
+      `db_path = ${JSON.stringify(join(configDir, "cempala.db"))}`,
+      `output_dir = ${JSON.stringify(join(configDir, "outputs"))}`,
+      "[trust]",
+      `home_root = ${JSON.stringify(home)}`,
+      "denylist = []",
+      "[agents.opencode]",
+      `exec_command = ["bun", "-e", ${JSON.stringify(slowOpenCode)}]`,
+    ].join("\n"), "utf8");
+
+    const s = await startServer({ HOME: home, USERPROFILE: home, CEMPALA_PROGRESS_HEARTBEAT_MS: "100" });
+    try {
+      await s.send({
+        jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "heartbeat-test", version: "0" } },
+      });
+      expect((await s.readOne())?.id).toBe(1);
+
+      await s.send({
+        jsonrpc: "2.0", id: 2, method: "tools/call",
+        params: {
+          name: "dispatch",
+          arguments: {
+            target_agent: "opencode", prompt: "slow reply", cwd: workspace,
+            wait_seconds: 10, created_by: "opencode",
+          },
+          _meta: { progressToken: "hb-1" },
+        },
+      });
+
+      // Everything the server writes before the response, in order. Bounded
+      // by wall clock, not by line count: while 100ms heartbeats are
+      // flowing, a line cap would quietly become a much shorter deadline
+      // than it looks (20 lines ≈ 2s), and a loaded CI box could exhaust
+      // it on notifications before the response arrives.
+      const readUntilResponse = async (id: number, deadlineMs: number) => {
+        const others: Array<{ method?: string; params?: { progressToken?: unknown; progress?: number } }> = [];
+        let response: JsonRpcResponse | null = null;
+        const deadline = Date.now() + deadlineMs;
+        while (!response && Date.now() < deadline) {
+          const line = await s.readOne();
+          if (!line) break;
+          if (line.id === id) response = line;
+          else others.push(line as (typeof others)[number]);
+        }
+        return { others, response };
+      };
+
+      const { others: beforeResponse, response } = await readUntilResponse(2, 10_000);
+      expect(response).not.toBeNull();
+      const body = JSON.parse(((response?.result as { content?: { text: string }[] })?.content?.[0]?.text) ?? "{}");
+      expect(body.ok).toBe(true);
+      expect(body.data.status).toBe("completed");
+      expect(body.data.result).toBe("HEARTBEAT_OK");
+
+      const heartbeats = beforeResponse.filter(
+        (n) => n.method === "notifications/progress" && n.params?.progressToken === "hb-1",
+      );
+      expect(heartbeats.length).toBeGreaterThanOrEqual(1);
+      // Progress must STRICTLY increase — a client resets its timeout per
+      // notification, but a repeated value would suggest a stuck counter,
+      // and a sort-based comparison would wave [1, 1, 1] through.
+      const values = heartbeats.map((n) => n.params!.progress!);
+      for (let i = 1; i < values.length; i++) {
+        expect(values[i]!).toBeGreaterThan(values[i - 1]!);
+      }
+
+      // Control: an equally slow dispatch WITHOUT a progressToken must stay
+      // silent for its whole run. A fast tool here would prove nothing — it
+      // settles before the 100ms timer could ever fire, so even a server
+      // that heartbeats unconditionally would pass. Running the same slow
+      // agent again also confirms the first call's timer was stopped rather
+      // than left ticking into this window.
+      await s.send({
+        jsonrpc: "2.0", id: 3, method: "tools/call",
+        params: {
+          name: "dispatch",
+          arguments: {
+            target_agent: "opencode", prompt: "slow reply, no token", cwd: workspace,
+            wait_seconds: 10, created_by: "opencode",
+          },
+        },
+      });
+      const control = await readUntilResponse(3, 10_000);
+      expect(control.response).not.toBeNull();
+      const controlBody = JSON.parse(((control.response?.result as { content?: { text: string }[] })?.content?.[0]?.text) ?? "{}");
+      expect(controlBody.data.status).toBe("completed");
+      expect(control.others.filter((n) => n.method === "notifications/progress")).toEqual([]);
+    } finally {
+      s.close();
+      await s.proc.exited;
+    }
+    // Explicit per-test timeout: the two 10s read deadlines above are only
+    // real if the test is allowed to reach them — Bun's default per-test
+    // timeout is 5s, which would kill a slow run before the deadlines this
+    // test advertises. 30s covers both reads plus server startup.
+  }, 30_000);
+
   test("every MCP tool works together, including an OpenCode dispatch, and persists auditable state", async () => {
     // Give the spawned server a hermetic config, database, output directory
     // and trust root. The fake OpenCode executable speaks the real JSONL

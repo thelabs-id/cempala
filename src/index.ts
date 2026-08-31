@@ -317,9 +317,94 @@ const TOOL_DEFS = [
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOL_DEFS }));
 
-server.setRequestHandler(CallToolRequestSchema, async (req) => {
+/**
+ * How often a long-running tool call sends a `notifications/progress`
+ * heartbeat to the client (when the client asked for progress).
+ *
+ * WHY THIS EXISTS — the "dispatch looks non-responsive" failure. MCP
+ * clients time out tool calls on their own clock, and those clocks are
+ * far shorter than a dispatch is allowed to run: the MCP SDK's client
+ * default is 60s, and OpenCode passes that default through unless the
+ * user sets a per-server `timeout` in opencode.json(c). A dispatch with
+ * `wait_seconds: 600` then plays out as: cempala runs the target agent
+ * to completion, writes the task row, returns the result — and the
+ * caller gave up at 60s and never sees any of it. Both sides behave
+ * exactly as documented, and the handoff still dies.
+ *
+ * The protocol's own answer is progress. A client that wants to keep a
+ * slow request alive sends a `progressToken` in `_meta` and resets its
+ * timeout every time a progress notification for that token arrives
+ * (`resetTimeoutOnProgress` in the SDK; OpenCode enables it for every
+ * MCP tool call). So: when — and only when — the request carries a
+ * token, we heartbeat against it until the tool returns. A client that
+ * sent no token gets no notifications and keeps whatever timeout policy
+ * it had; we cannot rescue it, and inventing tokens it never asked for
+ * would be protocol noise, not help.
+ *
+ * 10s sits comfortably under the shortest default we have to beat (60s)
+ * while staying invisible next to the work a dispatch does. The env
+ * override exists for the test suite, which should not need a 10-second
+ * sleep to observe one heartbeat.
+ */
+const PROGRESS_HEARTBEAT_MS = (() => {
+  const raw = process.env.CEMPALA_PROGRESS_HEARTBEAT_MS;
+  if (raw) {
+    const n = Number(raw);
+    // Bounded above by the largest delay a 32-bit timer honors: past
+    // 2^31-1 ms, Node and Bun clamp the interval to 1ms — which would
+    // turn an out-of-range override into a notification firehose, the
+    // exact opposite of what a huge value asks for. Integers only, so a
+    // fractional override is rejected rather than silently floored.
+    if (Number.isInteger(n) && n >= 10 && n <= 2_147_483_647) return n;
+  }
+  return 10_000;
+})();
+
+interface ProgressExtra {
+  _meta?: { progressToken?: string | number };
+  signal: AbortSignal;
+  sendNotification: (n: {
+    method: "notifications/progress";
+    params: { progressToken: string | number; progress: number };
+  }) => Promise<void>;
+}
+
+/**
+ * Start the per-call heartbeat. Returns a `stop` handle the caller MUST
+ * invoke when the tool settles; until then, a notification goes out every
+ * PROGRESS_HEARTBEAT_MS. Fast tools stop the timer before it ever fires,
+ * so in practice only dispatch's bounded wait produces traffic.
+ */
+function startProgressHeartbeat(extra: ProgressExtra): { stop: () => void } {
+  const token = extra._meta?.progressToken;
+  if (token === undefined) return { stop: () => {} };
+  let progress = 0;
+  const timer = setInterval(() => {
+    // The client cancelled or timed out anyway — nobody is listening for
+    // this token any more, so go quiet rather than write to a dead request.
+    if (extra.signal.aborted) {
+      clearInterval(timer);
+      return;
+    }
+    progress += 1;
+    extra.sendNotification({
+      method: "notifications/progress",
+      params: { progressToken: token, progress },
+    }).catch(() => clearInterval(timer)); // transport gone — stop trying
+  }, PROGRESS_HEARTBEAT_MS);
+  // Never let a heartbeat keep the server process alive on its own; the
+  // guard mirrors dispatch.ts (Bun/Node expose unref(), other runtimes
+  // degrade to a live timer rather than a crash).
+  (timer as { unref?: () => void }).unref?.();
+  return { stop: () => clearInterval(timer) };
+}
+
+server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   const { name, arguments: args } = req.params;
   const t0 = Date.now();
+  // Keep the client's own request timeout at bay for as long as the tool
+  // is legitimately still working — see PROGRESS_HEARTBEAT_MS above.
+  const heartbeat = startProgressHeartbeat(extra);
   let result: unknown;
   let summary = "ok";
   let ok = true;
@@ -339,6 +424,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     summary = `exception: ${err instanceof Error ? err.message : String(err)}`;
     result = { ok: false, error: summary, code: "exception" };
   }
+  // The tool has settled either way; from here on the response races the
+  // heartbeat only as noise, so stop it before the bookkeeping below.
+  heartbeat.stop();
   // Run the reaper (FR-17) on every tool call.
   try { sweepStaleTasks(db); } catch { /* never fail a tool on reaper errors */ }
   appendAudit(db, {
