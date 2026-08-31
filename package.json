@@ -1,6 +1,6 @@
 {
   "name": "cempala",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "A local MCP server that lets independent AI coding agents hand work to each other on the same machine.",
   "type": "module",
   "private": true,
