@@ -18,6 +18,7 @@
 // cannot change what runs.
 
 import { existsSync, mkdirSync } from "node:fs";
+import type { DB } from "../db/client.ts";
 import { basename, join } from "node:path";
 import { resolveExecutable } from "../platform/spawn.ts";
 
@@ -86,7 +87,59 @@ export function discardWorktree(wt: Worktree): void {
 
 export type RemoveOutcome =
   | { ok: true; removed: true; branch_deleted: boolean; detail: string }
-  | { ok: false; error: string; code: "dirty_worktree" | "unmerged_branch" | "git_failed" };
+  | { ok: false; error: string; code: "dirty_worktree" | "unreferenced_commits" | "unmerged_branch" | "git_failed" };
+
+/**
+ * Why removing this worktree would lose commits, or null. A worktree can be
+ * clean while its HEAD is DETACHED on commits no branch or tag contains —
+ * reachable only from the worktree's own HEAD, which removal deletes, so
+ * they would become garbage. A clean status is not enough.
+ */
+function unreferencedHead(path: string): string | null {
+  const head = git(["-C", path, "rev-parse", "--verify", "HEAD"]);
+  if (head.code !== 0) return null; // no commit checked out: nothing to lose
+  const refs = git(["-C", path, "for-each-ref", "--count=1", "--contains", head.out, "refs/heads/", "refs/tags/"]);
+  if (refs.code !== 0) return `could not check whether HEAD ${head.out.slice(0, 12)} is on a branch (${refs.err})`;
+  return refs.out === ""
+    ? `the worktree's HEAD (${head.out.slice(0, 12)}) is on no branch or tag, so removing the worktree would leave those commits unreferenced; create a branch for them, or pass force: true`
+    : null;
+}
+
+const ACTIVE = "'pending', 'claimed', 'running'";
+
+/**
+ * Claim a worktree for removal, in the shared database, before touching it:
+ * marks every task in it removed — only if none of them is active, in one
+ * statement, so two servers sharing the database cannot interleave a
+ * removal with a continuation starting there. A continuation inserts its
+ * own (active) row first and then checks worktreeRemovalClaimed, so one of
+ * the two always sees the other. False when the worktree is in use, or
+ * every row was already marked.
+ */
+export function claimWorktreeRemoval(db: DB, path: string, at: number): boolean {
+  const r = db.run(
+    `UPDATE tasks SET worktree_removed_at = ?
+      WHERE worktree_path = ? AND worktree_removed_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM tasks a WHERE a.worktree_path = ? AND a.status IN (${ACTIVE}))`,
+    [at, path, path]);
+  return r.changes > 0;
+}
+
+/** Undo a claim whose removal did not happen (dirty, refused, git failed). */
+export function releaseWorktreeClaim(db: DB, path: string, at: number): void {
+  db.run(`UPDATE tasks SET worktree_removed_at = NULL WHERE worktree_path = ? AND worktree_removed_at = ?`, [path, at]);
+}
+
+/** Whether any task in this worktree has it marked removed (or claimed for removal). */
+export function worktreeRemovalClaimed(db: DB, path: string): boolean {
+  return db.get(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND worktree_removed_at IS NOT NULL LIMIT 1`, [path]) != null; // bun:sqlite answers null, not undefined, for no row
+}
+
+/** Whether any task in this worktree is still active. */
+export function worktreeActiveTask(db: DB, path: string): { id: string; status: string } | undefined {
+  return db.get<{ id: string; status: string }>(
+    `SELECT id, status FROM tasks WHERE worktree_path = ? AND status IN (${ACTIVE}) LIMIT 1`, [path]) ?? undefined;
+}
 
 /**
  * Remove a task's worktree. Never discards work silently: a worktree with
@@ -105,6 +158,8 @@ export function removeWorktree(path: string, branch: string, repo: string | null
       if (status.code === 0 && status.out.length > 0) {
         return { ok: false, error: `the worktree at ${path} has uncommitted changes; commit them, or pass force: true to discard them`, code: "dirty_worktree" };
       }
+      const lost = unreferencedHead(path);
+      if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
     }
     const rm = git(["-C", repo ?? path, "worktree", "remove", ...(opts.force ? ["--force"] : []), path]);
     if (rm.code !== 0) return { ok: false, error: `git worktree remove failed: ${rm.err || rm.out}`, code: "git_failed" };

@@ -1,0 +1,184 @@
+// test/unit/worktree-review.test.ts
+//
+// Fixes from the Codex review of worktree isolation:
+//   1. a run directory that a symlink in HEAD points outside the worktree is
+//      refused, and its worktree discarded;
+//   2. removing a worktree never orphans commits only its detached HEAD
+//      reaches — neither remove_worktree nor retention;
+//   3. request_key fingerprints keep their old shape without isolation, so
+//      a retry of a row an older cempala recorded is still a duplicate;
+//   4. removal is claimed in the database, so a continuation starting
+//      elsewhere cannot run in a worktree being deleted;
+//   5. retention looks at a skipped worktree again later.
+
+import { describe, test, expect } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
+import type { AppConfig } from "../../src/config.ts";
+import { dispatch, requestedPath, worktreesDir } from "../../src/tools/dispatch.ts";
+import { createTask } from "../../src/tools/create-task.ts";
+import { removeTaskWorktree } from "../../src/tools/remove-worktree.ts";
+import { claimWorktreeRemoval, createWorktree } from "../../src/tools/worktree.ts";
+import { requestFingerprint } from "../../src/tools/request-key.ts";
+import { pruneWorktrees } from "../../src/reaper.ts";
+import { canonicalize } from "../../src/security/paths.ts";
+import { resolveExecutable } from "../../src/platform/spawn.ts";
+
+const HAS_GIT = resolveExecutable("git") !== null;
+
+function git(cwd: string, ...args: string[]): string {
+  const r = Bun.spawnSync({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
+  return r.stdout.toString().trim();
+}
+
+function setup(base: AppConfig) {
+  const dir = mkdtempSync(join(tmpdir(), "cempala-wtr-"));
+  const root = mkdtempSync(join(tmpdir(), "cempala-wtr-home-"));
+  const repo = join(root, "proj");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.email", "test@example.invalid");
+  git(repo, "config", "user.name", "test");
+  writeFileSync(join(repo, "src", "app.txt"), "v1\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "initial");
+  writeFileSync(join(dir, "agent.js"),
+    `require("node:fs").writeFileSync("agent-was-here.txt", "x");
+     console.log(JSON.stringify({ result: process.cwd() }));`);
+  const agent = { exec_command: [process.execPath, join(dir, "agent.js")] };
+  const cfg: AppConfig = {
+    ...base,
+    trust: { ...base.trust, home_root: root },
+    server: { db_path: join(root, ".cempala", "cempala.db"), output_dir: join(root, ".cempala", "outputs") },
+    agents: { codex: agent, claude: agent, antigravity: agent, opencode: agent },
+  };
+  return { cfg, repo, cleanup: () => { for (const d of [dir, root]) { try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ } } } };
+}
+
+/** A worktree recorded as a finished task's, the way dispatch records it. */
+function recorded(env: { db: import("../../src/db/client.ts").DB }, cfg: AppConfig, repo: string, id: string, completedAt = 0) {
+  const m = createWorktree(repo, id, worktreesDir(cfg));
+  if (!m.ok) throw new Error(m.error);
+  const wt = m.worktree;
+  env.db.run(
+    `INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, agent_session_id, network_enforcement,
+                       worktree_path, worktree_branch, worktree_base, worktree_repo)
+     VALUES (?, 'w', 'codex', ?, 'completed', 'dispatch', 0, ?, 'sess-1', 'sandboxed', ?, ?, ?, ?)`,
+    [id, canonicalize(wt.runCwd), completedAt, wt.path, wt.branch, wt.base, wt.repo]);
+  return { ...wt, runCwd: canonicalize(wt.runCwd) };
+}
+
+describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
+  test.skipIf(!CAN_SYMLINK)("#1 a run directory a symlink in HEAD points outside the worktree is refused, and nothing is left behind", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      // In HEAD, `lib` is a symlink to an absolute path in the caller's own
+      // checkout; locally it is a real directory (uncommitted).
+      const target = join(repo, "src");
+      symlinkSync(target, join(repo, "lib"), "dir");
+      git(repo, "add", "lib");
+      git(repo, "commit", "-q", "-m", "lib link");
+      rmSync(join(repo, "lib"), { recursive: true, force: true });
+      mkdirSync(join(repo, "lib"));
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "work", cwd: join(repo, "lib"), isolation: "worktree", wait_seconds: 20 });
+      expect(!r.ok && r.code).toBe("worktree_failed");
+      expect(existsSync(join(target, "agent-was-here.txt"))).toBe(false);
+      expect(git(repo, "worktree", "list").split("\n").length).toBe(1);
+      expect(git(repo, "branch", "--list", "cempala/*")).toBe("");
+    } finally { cleanup(); }
+  }));
+
+  test("#2 commits only a detached HEAD reaches are never orphaned by removal", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const now = 100 * day;
+      const wt = recorded(env, cfg, repo, "detach00-task", now - 30 * day);
+      git(wt.path, "checkout", "-q", "--detach");
+      git(wt.path, "config", "user.email", "test@example.invalid");
+      git(wt.path, "config", "user.name", "test");
+      writeFileSync(join(wt.path, "only-here.txt"), "precious");
+      git(wt.path, "add", "-A");
+      git(wt.path, "commit", "-q", "-m", "on no branch");
+      expect(git(wt.path, "status", "--porcelain")).toBe(""); // clean, yet not safe
+
+      const r = removeTaskWorktree(env.db, { task_id: "detach00-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      expect(existsSync(wt.path)).toBe(true);
+      // The claim was released: the task is not marked removed.
+      expect(env.db.get<{ r: number | null }>(`SELECT worktree_removed_at AS r FROM tasks WHERE id = 'detach00-task'`)?.r).toBeNull();
+
+      expect(pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 }, now)).toBe(0);
+      expect(existsSync(join(wt.path, "only-here.txt"))).toBe(true);
+
+      // With a branch on it, removal is safe again.
+      git(wt.path, "branch", "keep-this");
+      const ok = removeTaskWorktree(env.db, { task_id: "detach00-task" });
+      if (!ok.ok) throw new Error(JSON.stringify(ok));
+      expect(git(repo, "log", "-1", "--format=%s", "keep-this")).toBe("on no branch");
+    } finally { cleanup(); }
+  }));
+
+  test("#3 a retry of a request recorded before isolation existed is still a duplicate", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      // The fingerprint exactly as 0.7.0 computed it — no isolation key.
+      const old = requestFingerprint({
+        via: "mailbox", description: "work", assigned_to: null, cwd: requestedPath(repo), deliver: false, read_only: false,
+      });
+      env.db.run(`INSERT INTO agents(id, display_name, created_at) VALUES ('me', 'me', 0)`);
+      env.db.run(
+        `INSERT INTO tasks(id, description, created_by, cwd, status, via, created_at, request_key, request_fingerprint)
+         VALUES ('old-task', 'work', 'me', ?, 'pending', 'mailbox', 0, 'k1', ?)`, [canonicalize(repo), old]);
+      const r = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1" });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.data.status).toBe("duplicate");
+      // With isolation it is different work.
+      const iso = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1", isolation: "worktree" });
+      expect(!iso.ok && iso.code).toBe("request_key_conflict");
+    } finally { cleanup(); }
+  }));
+
+  test("#4 a continuation that loses the race to a removal claim never runs", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "race0000-task");
+      // Another server claimed the worktree after this one checked it.
+      expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe(true);
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.runCwd, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "race0000-task", worktree: wt });
+      expect(!r.ok && r.code).toBe("worktree_removed");
+      expect(existsSync(join(wt.path, "agent-was-here.txt"))).toBe(false);
+      expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE status = 'rejected'`)?.n).toBe(1);
+    } finally { cleanup(); }
+  }));
+
+  test("#4 a claim backs off while any task in the worktree is active", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "busy0000-task");
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, worktree_path) VALUES ('child', 'w', ?, 'pending', 'dispatch', 0, ?)`, [wt.runCwd, wt.path]);
+      expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe(false);
+      expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE worktree_removed_at IS NOT NULL`)?.n).toBe(0);
+    } finally { cleanup(); }
+  }));
+
+  test("#5 retention looks at a skipped worktree again later, and removes it once clean", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const now = 200 * day;
+      const wt = recorded(env, cfg, repo, "retry000-task", now - 30 * day);
+      writeFileSync(join(wt.path, "wip.txt"), "x");
+      const opts = { worktreesDir: worktreesDir(cfg), retentionDays: 14 };
+      expect(pruneWorktrees(env.db, opts, now)).toBe(0);
+      rmSync(join(wt.path, "wip.txt"));
+      expect(pruneWorktrees(env.db, opts, now + 60 * 60 * 1000)).toBe(0); // within the retry window
+      expect(pruneWorktrees(env.db, opts, now + 7 * 60 * 60 * 1000)).toBe(1);
+      expect(existsSync(wt.path)).toBe(false);
+    } finally { cleanup(); }
+  }));
+});

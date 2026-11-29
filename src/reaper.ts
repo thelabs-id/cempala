@@ -21,7 +21,7 @@ import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
-import { removeWorktree } from "./tools/worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim } from "./tools/worktree.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
@@ -170,8 +170,13 @@ export function pruneOutputs(
 
 /** Most worktrees one pass touches with git; the rest wait for the next. */
 const WORKTREE_BATCH = 5;
-/** Worktrees found dirty by this process: left alone, not re-asked every pass. */
-const dirtyWorktrees = new Set<string>();
+/**
+ * Worktrees this process found it could not remove (dirty, unreferenced
+ * commits, git refused), and when to look again. Re-asked after a while
+ * rather than never: a worktree gets committed and becomes clean.
+ */
+const skippedWorktrees = new Map<string, number>();
+const SKIP_RETRY_MS = 6 * 60 * 60 * 1000;
 
 /**
  * Opt-in worktree retention (`[server].worktree_retention_days`): remove the
@@ -201,27 +206,33 @@ export function pruneWorktrees(
      HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running', 'needs_approval') THEN 1 ELSE 0 END) = 0
         AND max(coalesce(completed_at, created_at)) < ?
       ORDER BY max(coalesce(completed_at, created_at))
-      LIMIT 200`,
+      LIMIT 5000`,
     [cutoff],
   );
   let removed = 0;
   let touched = 0;
   for (const w of rows) {
     if (touched >= WORKTREE_BATCH) break;
-    if (dirtyWorktrees.has(w.path)) continue;
+    if ((skippedWorktrees.get(w.path) ?? 0) > now) continue;
     if (!isInside(w.path, opts.worktreesDir)) {
       // Not ours to delete; stop considering it.
       db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [now, w.path]);
       continue;
     }
+    // Claimed in the database first: a continuation that started on another
+    // server since the query above makes the claim fail, and is left alone.
+    const at = Date.now();
+    if (!claimWorktreeRemoval(db, w.path, at)) continue;
     touched++;
     const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false });
     if (!out.ok) {
-      // Dirty, or git refused: someone's work, or something to look at by hand.
-      dirtyWorktrees.add(w.path);
+      // Dirty, unreferenced commits, or git refused: someone's work, or
+      // something to look at by hand. Released, and asked again later.
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
       continue;
     }
-    db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [now, w.path]);
+    skippedWorktrees.delete(w.path);
     removed++;
   }
   return removed;

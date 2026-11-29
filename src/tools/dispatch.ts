@@ -32,7 +32,7 @@ import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
 import { evaluateTrustBoundary } from "../security/trust-boundary.ts";
 import { effectivePathDenylist, findPromptDenylistHit, matchAbsolutePathDenylist, PROMPT_DENYLIST_GUIDANCE } from "../security/denylist.ts";
-import { canonicalize } from "../security/paths.ts";
+import { canonicalize, isInside } from "../security/paths.ts";
 import { ensureAbsolute, expandHome } from "../platform/paths.ts";
 import { resolveAgentArgv, readOnlyProblem, type AgentId, type NetworkEnforcement, type ReadOnlyEnforcement } from "./agent-args.ts";
 import { AGENT_IDS } from "../config.ts";
@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, discardWorktree, type Worktree } from "./worktree.ts";
+import { createWorktree, discardWorktree, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -162,7 +162,22 @@ export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskI
   const origin = classifyForRecord(db, cfg, originCwd);
   if (origin.kind !== "allowed") return { kind: "refused", verdict: origin };
   const made = createWorktree(originCwd, taskId, worktreesDir(cfg));
-  return made.ok ? { kind: "made", worktree: made.worktree } : { kind: "failed", error: made.error };
+  if (!made.ok) return { kind: "failed", error: made.error };
+  // The run directory, resolved, must still be INSIDE the worktree. The
+  // caller's subdirectory is mapped by name, and in the committed tree that
+  // name can be a symlink (a real directory in the caller's checkout, a link
+  // in HEAD): following it would run the agent outside its worktree —
+  // possibly in the very tree isolation exists to protect. The trust
+  // boundary alone cannot catch that, because the target can be allowed.
+  const runCwd = canonicalize(made.worktree.runCwd);
+  if (!isInside(runCwd, canonicalize(made.worktree.path))) {
+    discardWorktree(made.worktree);
+    return {
+      kind: "failed",
+      error: `${made.worktree.runCwd} resolves to ${runCwd}, outside the worktree (a symlink in the committed tree); run from the repository root or a directory that is real in HEAD`,
+    };
+  }
+  return { kind: "made", worktree: { ...made.worktree, runCwd } };
 }
 
 export async function dispatch(
@@ -309,7 +324,10 @@ export async function dispatch(
     allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
     read_only: readOnly,
     resume: continuation ? { session: continuation.resumeSessionId, parent: continuation.parentTaskId } : null,
-    isolation: input.isolation ?? null,
+    // Only when set: a fingerprint hashes every key, a null one included,
+    // so adding `isolation: null` to every request would make a retry of a
+    // row recorded by an older cempala a request_key_conflict.
+    ...(input.isolation ? { isolation: input.isolation } : {}),
   });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
@@ -461,6 +479,16 @@ export async function dispatch(
     };
   }
   if (!record("pending", null, false)) { discardFresh(); return lostRace(); }
+  // A continuation into an existing worktree: now that this row exists (and
+  // so counts as the worktree being in use), make sure no removal claimed
+  // the worktree before it did — see claimWorktreeRemoval. Either the claim
+  // saw this row and backed off, or it got there first and this run must
+  // not start in a directory that is being deleted.
+  if (worktree && !freshWorktree && worktreeRemovalClaimed(db, worktree.path)) {
+    const why = `worktree ${worktree.path} was removed before this continuation could start; its branch ${worktree.branch} keeps the work`;
+    db.run(`UPDATE tasks SET status = 'rejected', result = ?, completed_at = ? WHERE id = ? AND status = 'pending'`, [why, Date.now(), id]);
+    return { ok: false, error: why, code: "worktree_removed" };
+  }
   const ran = await verdict.run(
     clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );

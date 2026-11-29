@@ -5,7 +5,7 @@
 
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
-import { removeWorktree } from "./worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, worktreeActiveTask } from "./worktree.ts";
 
 export interface RemoveWorktreeInput {
   task_id: string;
@@ -42,22 +42,31 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
   // Removing a worktree an agent is still working in would pull the floor
   // out from under it — and a continuation works in its parent's worktree,
   // so every task recorded in it counts, not only this one.
-  const active = db.get<{ id: string; status: string }>(
-    `SELECT id, status FROM tasks WHERE worktree_path = ? AND status IN ('pending', 'claimed', 'running') LIMIT 1`,
-    [row.worktree_path]);
-  if (active) {
+  const busy = () => {
+    const active = worktreeActiveTask(db, row.worktree_path!);
+    if (!active) return null;
     const who = active.id === input.task_id ? `task ${input.task_id} is` : `task ${active.id}, in the same worktree, is`;
-    return { ok: false, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
+    return { ok: false as const, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
+  };
+  const inUse = busy();
+  if (inUse) return inUse;
+  // Claimed in the database before git touches anything, so a continuation
+  // starting on another server cannot slip in between (claimWorktreeRemoval).
+  // Not claimed and not busy means it was already marked removed — only the
+  // branch can be left to delete.
+  const at = Date.now();
+  const claimed = claimWorktreeRemoval(db, row.worktree_path, at);
+  if (!claimed) {
+    const raced = busy();
+    if (raced) return raced;
   }
   const r = removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
     deleteBranch: input.delete_branch === true,
     force: input.force === true,
   });
-  // The worktree is gone even when the branch was kept (unmerged_branch):
-  // record that on every task that ran in it.
-  if (r.ok || r.code === "unmerged_branch") {
-    db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [Date.now(), row.worktree_path]);
-  }
+  // The worktree stays (refused, or git failed): release the claim. When only
+  // the branch was kept (unmerged_branch) the worktree is gone, and stays marked.
+  if (!r.ok && r.code !== "unmerged_branch" && claimed) releaseWorktreeClaim(db, row.worktree_path, at);
   if (!r.ok) return { ok: false, error: r.error, code: r.code };
   return {
     ok: true,

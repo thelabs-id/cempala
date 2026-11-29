@@ -15,6 +15,8 @@
 # cases. The tree is copied out of the read-only mount, without
 # node_modules, dist or .git, and shell scripts are converted back to LF —
 # git stores LF; a Windows checkout with core.autocrlf has CRLF.
+#
+# Exits non-zero if any check failed, so it can gate a push.
 
 set -u
 
@@ -33,11 +35,44 @@ cd "$w" || exit 1
 find . -name "*.sh" -exec sed -i 's/\r$//' {} +
 
 echo "== $(uname -sm) as $(id -un), bun $(bun --version), $(git --version 2>/dev/null || echo 'no git')"
-bun install --frozen-lockfile >/dev/null 2>&1 && echo "install ok"
-echo "== typecheck"; bun run typecheck 2>&1 | tail -3
-echo "== unit"; bun test test/unit 2>&1 | grep -E "^\(fail\)|^ +[0-9]+ (pass|fail|skip)"
-echo "== build + smoke"
-bun build --compile src/index.ts --outfile /tmp/cempala-linux >/dev/null 2>&1 && bash scripts/smoke-test.sh /tmp/cempala-linux 2>&1 | tail -8
-echo "== doctor"; HOME=$(mktemp -d) /tmp/cempala-linux --doctor | tail -12
-echo "== test-install"; bash scripts/test-install.sh 2>&1 | tail -4
-echo "== test-uninstall"; bash scripts/test-uninstall.sh 2>&1 | tail -4
+
+# pipefail: the filters that trim each check's output must not hide its
+# exit status.
+set -o pipefail
+failed=()
+check() {
+  local name=$1; shift
+  echo "== $name"
+  "$@" || failed+=("$name")
+}
+
+step_install()   { bun install --frozen-lockfile >/dev/null 2>&1; }
+step_typecheck() { bun run typecheck 2>&1 | tail -3; }
+step_unit() {
+  local log rc
+  log=$(mktemp)
+  bun test test/unit >"$log" 2>&1; rc=$?
+  grep -E '^\(fail\)|^ +[0-9]+ (pass|fail|skip)' "$log"
+  return $rc
+}
+step_smoke() {
+  bun build --compile src/index.ts --outfile /tmp/cempala-linux >/dev/null 2>&1 \
+    && bash scripts/smoke-test.sh /tmp/cempala-linux 2>&1 | tail -8
+}
+step_doctor()    { HOME=$(mktemp -d) /tmp/cempala-linux --doctor | tail -12; }
+step_install_suite()   { bash scripts/test-install.sh 2>&1 | tail -4; }
+step_uninstall_suite() { bash scripts/test-uninstall.sh 2>&1 | tail -4; }
+
+check install step_install
+check typecheck step_typecheck
+check unit step_unit
+check "build + smoke" step_smoke
+check doctor step_doctor
+check test-install step_install_suite
+check test-uninstall step_uninstall_suite
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "== FAILED: ${failed[*]}"
+  exit 1
+fi
+echo "== all checks passed"

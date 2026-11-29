@@ -208,7 +208,10 @@ export function createTask(
   const fingerprint = requestFingerprint({
     via: "mailbox", description: input.description, assigned_to: input.assigned_to ?? null,
     cwd: requestedPath(input.cwd), deliver: input.deliver !== false, read_only: input.read_only === true,
-    isolation: input.isolation ?? null,
+    // Only when set: a fingerprint hashes every key, a null one included,
+    // so adding `isolation: null` to every request would make a retry of a
+    // row recorded by an older cempala a request_key_conflict.
+    ...(input.isolation ? { isolation: input.isolation } : {}),
   });
   const answerDuplicate = (): Result<CreateTaskOutput> | null => {
     if (requestKey === null) return null;
