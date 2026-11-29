@@ -101,7 +101,14 @@ export type TaskDelivery =
         /** Meant to run; the launch itself threw. Still claimable. */
         | "start_failed"
         /** Someone claimed it before delivery could start it. */
-        | "claimed_elsewhere";
+        | "claimed_elsewhere"
+        /**
+         * Settled by someone else (a manual claim and complete, or a
+         * cancel) before delivery could start it. Nothing was launched.
+         */
+        | "settled_elsewhere";
+      /** The result whoever settled it recorded, for "settled_elsewhere". */
+      detail?: string;
     };
 
 export type CreateTaskOutput =
@@ -341,9 +348,28 @@ export function createTask(
   // can hold are genuinely different outcomes that must not be flattened
   // into one cheerful answer. `Bun.which` proved an executable resolves;
   // it did not prove the spawn succeeds.
-  const row = db.get<{ status: string; result: string | null }>(
-    `SELECT status, result FROM tasks WHERE id = ?`, [id],
+  // `started_at` is written only by the launcher, immediately before it
+  // spawns — so it is the record of whether THIS call started a worker.
+  // The row's status alone cannot say: a task claimed and completed by
+  // hand in the window before delivery looks exactly like a delivered run
+  // that finished fast, and reporting that as "dispatched", with a
+  // network_enforcement for a process that never existed, would be the
+  // invention every branch below exists to avoid.
+  const row = db.get<{ status: string; result: string | null; started_at: number | null }>(
+    `SELECT status, result, started_at FROM tasks WHERE id = ?`, [id],
   );
+  const launched = row?.started_at !== null && row?.started_at !== undefined;
+
+  // Finished without this call ever launching it: settled elsewhere.
+  if ((row?.status === "completed" || row?.status === "failed") && !launched) {
+    return {
+      ok: true,
+      data: {
+        status: row.status, task_id: id, cwd: validatedCwd, delivery: "queued",
+        reason: "settled_elsewhere", detail: row.result ?? undefined,
+      },
+    };
+  }
 
   // Rejected: the prompt rules refused it. A real refusal, never a
   // successfully queued task. (Normally caught by the earlier preflight;
