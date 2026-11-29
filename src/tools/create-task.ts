@@ -330,11 +330,11 @@ export function createTask(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, worktree_path, worktree_branch, worktree_base, worktree_repo)
-         VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir)
+         VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.description, input.created_by, input.assigned_to ?? null, validatedCwd, status, createdAt,
          result, completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
-         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null],
+         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null, worktree?.gitDir ?? null],
       );
       return true;
     } catch (err) {

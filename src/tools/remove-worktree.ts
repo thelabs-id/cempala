@@ -33,8 +33,8 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
       return { ok: false, error: `${k} must be a boolean (got ${typeof v})`, code: "invalid_input" };
     }
   }
-  const row = db.get<{ status: string; worktree_path: string | null; worktree_branch: string | null; worktree_repo: string | null }>(
-    `SELECT status, worktree_path, worktree_branch, worktree_repo FROM tasks WHERE id = ?`, [input.task_id]);
+  const row = db.get<{ status: string; worktree_path: string | null; worktree_branch: string | null; worktree_repo: string | null; worktree_gitdir: string | null }>(
+    `SELECT status, worktree_path, worktree_branch, worktree_repo, worktree_gitdir FROM tasks WHERE id = ?`, [input.task_id]);
   if (!row) return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
   if (!row.worktree_path || !row.worktree_branch) {
     return { ok: false, error: `task ${input.task_id} did not run in a worktree`, code: "no_worktree" };
@@ -63,6 +63,7 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
     force: input.force === true,
     // Without a claim the directory is never touched.
     touchDirectory: claim === "claimed",
+    gitDir: row.worktree_gitdir,
   });
   if (claim === "claimed") {
     // Gone (or gone with its unmerged branch kept): record it. Still there

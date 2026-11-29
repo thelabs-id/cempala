@@ -198,8 +198,8 @@ export function pruneWorktrees(
   // One row per worktree: a continuation works in its parent's worktree, so
   // the worktree is idle only when ALL its tasks are finished, and old only
   // when the LAST of them is.
-  const rows = db.all<{ path: string; branch: string; repo: string | null }>(
-    `SELECT worktree_path AS path, max(worktree_branch) AS branch, max(worktree_repo) AS repo
+  const rows = db.all<{ path: string; branch: string; repo: string | null; gitdir: string | null }>(
+    `SELECT worktree_path AS path, max(worktree_branch) AS branch, max(worktree_repo) AS repo, max(worktree_gitdir) AS gitdir
        FROM tasks
       WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL
       GROUP BY worktree_path
@@ -225,7 +225,7 @@ export function pruneWorktrees(
     const at = Date.now();
     if (claimWorktreeRemoval(db, w.path, at, { idleBefore: cutoff }) !== "claimed") continue;
     touched++;
-    const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false });
+    const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false, gitDir: w.gitdir });
     if (!out.ok) {
       // Dirty, unreferenced commits, or git refused: someone's work, or
       // something to look at by hand. Released, and asked again later.

@@ -66,9 +66,9 @@ function recorded(env: { db: import("../../src/db/client.ts").DB }, cfg: AppConf
   const wt = m.worktree;
   env.db.run(
     `INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, agent_session_id, network_enforcement,
-                       worktree_path, worktree_branch, worktree_base, worktree_repo)
-     VALUES (?, 'w', 'codex', ?, 'completed', 'dispatch', 0, ?, 'sess-1', 'sandboxed', ?, ?, ?, ?)`,
-    [id, canonicalize(wt.runCwd), completedAt, wt.path, wt.branch, wt.base, wt.repo]);
+                       worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir)
+     VALUES (?, 'w', 'codex', ?, 'completed', 'dispatch', 0, ?, 'sess-1', 'sandboxed', ?, ?, ?, ?, ?)`,
+    [id, canonicalize(wt.runCwd), completedAt, wt.path, wt.branch, wt.base, wt.repo, wt.gitDir ?? null]);
   return { ...wt, runCwd: canonicalize(wt.runCwd) };
 }
 
@@ -378,5 +378,71 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 4", () => {
       cleanup();
       try { rmSync(outside, { recursive: true, force: true }); } catch { /* ignore */ }
     }
+  }));
+});
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
+  test("a different worktree later made at the same path is neither continued in nor removed", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "replace0-task");
+      const movedTo = join(repo, "..", "moved-away");
+      git(repo, "worktree", "move", wt.path, movedTo);
+      git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "replace0-task", worktree: { ...wt, runCwd: wt.path } });
+      expect(!r.ok && r.code).toBe("worktree_escape");
+      const rm = removeTaskWorktree(env.db, { task_id: "replace0-task", force: true });
+      expect(!rm.ok && rm.code).toBe("not_this_worktree");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a worktree deleted by hand whose registration holds the only reference to detached commits is not unregistered", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "handdet0-task");
+      git(wt.path, "checkout", "-q", "--detach");
+      writeFileSync(join(wt.path, "only-here.txt"), "precious");
+      git(wt.path, "add", "-A");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "detached work");
+      const sha = git(wt.path, "rev-parse", "HEAD");
+      rmSync(wt.path, { recursive: true, force: true });
+      const r = removeTaskWorktree(env.db, { task_id: "handdet0-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      expect(git(repo, "worktree", "list", "--porcelain")).toContain(sha);
+      const forced = removeTaskWorktree(env.db, { task_id: "handdet0-task", force: true });
+      if (!forced.ok) throw new Error(JSON.stringify(forced));
+    } finally { cleanup(); }
+  }));
+
+  test("a run directory missing from HEAD (untracked locally) is refused, and nothing is left behind", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      mkdirSync(join(repo, "scratch"));
+      const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "scratch"), deliver: false, isolation: "worktree" });
+      expect(!r.ok && r.code).toBe("worktree_failed");
+      if (!r.ok) expect(r.error).toContain("last commit");
+      expect(git(repo, "worktree", "list").split(/\r?\n/).length).toBe(1);
+      expect(git(repo, "branch", "--list", "cempala/*")).toBe("");
+    } finally { cleanup(); }
+  }));
+
+  test("a repository whose git directory is denylisted gets no worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const sep = join(repo, "..", "separate-proj");
+      const gitDir = join(repo, "..", "vault", "proj.git");
+      mkdirSync(join(repo, "..", "vault"));
+      git(join(repo, ".."), "init", "-q", "-b", "main", "--separate-git-dir", gitDir, sep);
+      writeFileSync(join(sep, "f.txt"), "x");
+      git(sep, "add", "-A");
+      git(sep, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "i");
+      const denied = { ...cfg, trust: { ...cfg.trust, denylist: [...cfg.trust.denylist, join(repo, "..", "vault")] } };
+      const r = await dispatch(env.db, denied, { target_agent: "codex", prompt: "work", cwd: sep, isolation: "worktree" });
+      expect(!r.ok && r.code).toBe("worktree_failed");
+      if (!r.ok) expect(r.error).toContain("git directory");
+      expect(git(sep, "branch", "--list", "cempala/*")).toBe("");
+    } finally { cleanup(); }
   }));
 });

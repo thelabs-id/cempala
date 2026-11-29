@@ -19,6 +19,7 @@
 
 import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import type { DB } from "../db/client.ts";
+import { canonicalize } from "../security/paths.ts";
 import { basename, join } from "node:path";
 import { resolveExecutable } from "../platform/spawn.ts";
 
@@ -31,6 +32,8 @@ export interface Worktree {
   base: string;
   /** The repository root it belongs to. */
   repo: string;
+  /** Its git admin directory — its identity (absent on rows older than this column). */
+  gitDir?: string | null;
   /** Where the agent runs: the caller's cwd, mapped into the worktree. */
   runCwd: string;
 }
@@ -67,6 +70,19 @@ function git(args: string[]): Git {
  * in a real install), so it is inside the home trust boundary and a test
  * never writes into the real one.
  */
+/** The repository's common git directory (where refs and registrations are written). */
+export function commonGitDir(cwd: string): string | null {
+  const r = git(["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  return r.code === 0 ? r.out : null;
+}
+
+/** Whether `path` is still the very worktree recorded as `gitDir` (true when none was recorded). */
+function sameWorktree(path: string, gitDir: string | null | undefined): boolean {
+  if (!gitDir) return true;
+  const now = git(["-C", path, "rev-parse", "--absolute-git-dir"]);
+  return now.code === 0 && canonicalize(now.out) === canonicalize(gitDir);
+}
+
 /** The root of the git repository `cwd` is in, or why there is none. */
 export function repoRoot(cwd: string): { ok: true; root: string } | { ok: false; error: string } {
   const top = git(["-C", cwd, "rev-parse", "--show-toplevel"]);
@@ -96,7 +112,11 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
   // unrelated — the agent landed in the worktree root (caught in CI).
   const prefix = git(["-C", cwd, "rev-parse", "--show-prefix"]);
   const rel = prefix.code === 0 ? prefix.out.replace(/[\\/]+$/, "") : "";
-  return { ok: true, worktree: { path, branch, base: head.out, repo: root, runCwd: rel ? join(path, rel) : path } };
+  const gitDir = git(["-C", path, "rev-parse", "--absolute-git-dir"]);
+  return {
+    ok: true,
+    worktree: { path, branch, base: head.out, repo: root, gitDir: gitDir.code === 0 ? gitDir.out : null, runCwd: rel ? join(path, rel) : path },
+  };
 }
 
 /**
@@ -111,7 +131,32 @@ export function discardWorktree(wt: Worktree): void {
 
 export type RemoveOutcome =
   | { ok: true; removed: true; branch_deleted: boolean; detail: string }
-  | { ok: false; error: string; code: "dirty_worktree" | "unreferenced_commits" | "unmerged_branch" | "git_failed" };
+  | { ok: false; error: string; code: "dirty_worktree" | "unreferenced_commits" | "not_this_worktree" | "unmerged_branch" | "git_failed" };
+
+/**
+ * For a worktree whose directory is gone: whether its surviving registration
+ * holds a detached HEAD that no branch or tag contains (read from
+ * `git worktree list --porcelain`). Null when unregistering loses nothing.
+ */
+function registeredHeadUnreferenced(repo: string, path: string): string | null {
+  const list = git(["-C", repo, "worktree", "list", "--porcelain"]);
+  if (list.code !== 0) return `could not read the worktree registrations (${list.err})`;
+  const want = canonicalize(path);
+  for (const block of list.out.split(/\r?\n\r?\n/)) {
+    const lines = block.split(/\r?\n/);
+    const wt = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
+    if (!wt || canonicalize(wt) !== want) continue;
+    if (!lines.includes("detached")) return null;
+    const head = lines.find((l) => l.startsWith("HEAD "))?.slice("HEAD ".length);
+    if (!head) return null;
+    const refs = git(["-C", repo, "for-each-ref", "--count=1", "--contains", head, "refs/heads/", "refs/tags/"]);
+    if (refs.code !== 0) return `could not check whether ${head.slice(0, 12)} is on a branch (${refs.err})`;
+    return refs.out === ""
+      ? `the removed worktree's registration holds a detached HEAD (${head.slice(0, 12)}) on no branch or tag; unregistering it would leave those commits unreferenced — create a branch at ${head.slice(0, 12)}, or pass force: true`
+      : null;
+  }
+  return null; // not registered: nothing references anything through it
+}
 
 /**
  * Why removing this worktree would lose commits, or null. A worktree can be
@@ -207,6 +252,7 @@ export function finishWorktreeRemoval(db: DB, path: string, at: number): boolean
 export function isOwnWorktree(
   path: string, repo: string, worktreesRoot: string,
   canon: (p: string) => string, inside: (p: string, r: string) => boolean,
+  gitDir?: string | null,
 ): boolean {
   try {
     if (lstatSync(path).isSymbolicLink()) return false;
@@ -220,7 +266,10 @@ export function isOwnWorktree(
   const common = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
   const repoCommon = git(["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (top.code !== 0 || common.code !== 0 || repoCommon.code !== 0) return false;
-  return canon(top.out) === canon(path) && canon(common.out) === canon(repoCommon.out);
+  // And it is the SAME worktree, not another of the same repository made at
+  // this path after the first was moved away: its admin directory is the
+  // one recorded when it was made.
+  return canon(top.out) === canon(path) && canon(common.out) === canon(repoCommon.out) && sameWorktree(path, gitDir);
 }
 
 /** Whether the worktree is removed, or a live removal claim is on it. */
@@ -245,13 +294,21 @@ export function worktreeActiveTask(db: DB, path: string): { id: string; status: 
  */
 export function removeWorktree(
   path: string, branch: string, repo: string | null,
-  opts: { deleteBranch: boolean; force: boolean; /** False: leave the directory alone, only the branch. */ touchDirectory?: boolean },
+  opts: {
+    deleteBranch: boolean; force: boolean;
+    /** False: leave the directory alone, only the branch. */ touchDirectory?: boolean;
+    /** The recorded identity: a different worktree at this path is never touched. */ gitDir?: string | null;
+  },
 ): RemoveOutcome {
   // The repository was recorded when the worktree was made, because once the
   // worktree is gone it can no longer be asked — and "remove the worktree
   // now, delete the merged branch later" is the ordinary flow.
 
   if (opts.touchDirectory !== false && existsSync(path)) {
+    // Even with force: never remove a worktree that is not the one recorded.
+    if (!sameWorktree(path, opts.gitDir)) {
+      return { ok: false, error: `${path} is no longer the worktree this task ran in (a different worktree is there now); not touched`, code: "not_this_worktree" };
+    }
     if (!opts.force) {
       const status = git(["-C", path, "status", "--porcelain"]);
       if (status.code === 0 && status.out.length > 0) {
@@ -269,6 +326,12 @@ export function removeWorktree(
     // THIS worktree, or git keeps the branch "checked out" there. Not
     // `git worktree prune`, which would drop every unreachable worktree in
     // the repository, including ones merely unavailable for a moment.
+    // Its registration can be the only thing still referencing commits made
+    // on a detached HEAD there; unregistering would orphan them.
+    if (!opts.force) {
+      const lost = registeredHeadUnreferenced(repo, path);
+      if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
+    }
     const rm = git(["-C", repo, "worktree", "remove", path]);
     if (rm.code !== 0 && !/is not a working tree/i.test(rm.err)) {
       return { ok: false, error: `could not unregister the missing worktree ${path}: ${rm.err || rm.out}`, code: "git_failed" };

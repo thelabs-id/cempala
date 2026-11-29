@@ -57,6 +57,7 @@ interface Parent {
   worktree_branch: string | null;
   worktree_base: string | null;
   worktree_repo: string | null;
+  worktree_gitdir: string | null;
   worktree_removed_at: number | null;
 }
 
@@ -73,7 +74,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
 
   const parent = db.get<Parent>(
     `SELECT id, status, assigned_to, cwd, output_file, agent_session_id, network_enforcement, read_only_enforcement,
-            worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_removed_at
+            worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, worktree_removed_at
        FROM tasks WHERE id = ?`, [input.task_id]);
   if (!parent) return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
 
@@ -131,7 +132,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   // somewhere else. Once that worktree is gone, so is the place the session
   // worked in.
   const wt = parent.worktree_path && parent.worktree_branch && parent.worktree_base && parent.worktree_repo
-    ? { path: parent.worktree_path, branch: parent.worktree_branch, base: parent.worktree_base, repo: parent.worktree_repo, runCwd: parent.cwd }
+    ? { path: parent.worktree_path, branch: parent.worktree_branch, base: parent.worktree_base, repo: parent.worktree_repo, gitDir: parent.worktree_gitdir, runCwd: parent.cwd }
     : null;
   // Whether it still exists is dispatch's call, AFTER its keyed-retry
   // lookup: a retry of a continuation that already ran must get its

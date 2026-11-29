@@ -26,7 +26,7 @@
 //          task_id, network_enforcement}. The process keeps running; only
 //          `check_task` can retrieve its eventual result.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
+import { commonGitDir, createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -161,12 +161,6 @@ export type WorktreePrep =
 export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskId: string): WorktreePrep {
   const origin = classifyForRecord(db, cfg, originCwd);
   if (origin.kind !== "allowed") return { kind: "refused", verdict: origin };
-  // A worktree is a checkout of the WHOLE repository, not of the requested
-  // folder — so the repository root must pass the trust boundary too. A
-  // repository rooted at the home directory (a dotfiles repo) would
-  // otherwise copy tracked files from denylisted directories into a
-  // worktree that is not denylisted, and an approval of one subdirectory
-  // outside the home would copy its unapproved siblings.
   // Where the worktree would go must itself be allowed: with a db_path
   // outside the trust boundary, the run would otherwise only be refused
   // (needs_approval) after the worktree exists, naming a path that is not
@@ -178,6 +172,12 @@ export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskI
       error: `worktrees are made in ${worktreesDir(cfg)}, which is not allowed by the trust boundary (${dest.kind === "rejected" ? dest.error : dest.reason}); approve it with approve_path, or keep [server].db_path inside the home directory`,
     };
   }
+  // A worktree is a checkout of the WHOLE repository, not of the requested
+  // folder — so the repository root must pass the trust boundary too. A
+  // repository rooted at the home directory (a dotfiles repo) would
+  // otherwise copy tracked files from denylisted directories into a
+  // worktree that is not denylisted, and an approval of one subdirectory
+  // outside the home would copy its unapproved siblings.
   const found = repoRoot(originCwd);
   if (!found.ok) return { kind: "failed", error: found.error };
   const rootVerdict = classifyForRecord(db, cfg, canonicalize(found.root));
@@ -190,6 +190,15 @@ export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskI
       kind: "failed",
       error: `isolation checks out the whole repository, and its root ${found.root} is not allowed: ${why}`,
     };
+  }
+  // And so must the repository's git directory, which `git worktree add`
+  // writes to (the new branch, the registration) — for a linked checkout it
+  // is somewhere else entirely.
+  const common = commonGitDir(originCwd);
+  if (!common) return { kind: "failed", error: `could not find the git directory of ${found.root}` };
+  const commonVerdict = classifyForRecord(db, cfg, canonicalize(common));
+  if (commonVerdict.kind !== "allowed") {
+    return { kind: "failed", error: `isolation writes to the repository's git directory ${common}, which is not allowed by the trust boundary` };
   }
   const made = createWorktree(originCwd, taskId, worktreesDir(cfg));
   if (!made.ok) return { kind: "failed", error: made.error };
@@ -207,7 +216,20 @@ export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskI
       error: `${made.worktree.runCwd} resolves to ${runCwd}, outside the worktree (a symlink in the committed tree); run from the repository root or a directory that is real in HEAD`,
     };
   }
+  // And it must exist there: a directory that is untracked in the caller's
+  // checkout is simply absent from a checkout of HEAD.
+  if (!isDirectory(runCwd)) {
+    discardWorktree(made.worktree);
+    return {
+      kind: "failed",
+      error: `${originCwd} is not in the repository's last commit (untracked or uncommitted?), so the worktree has no such directory; commit it, or run from a directory that is in HEAD`,
+    };
+  }
   return { kind: "made", worktree: { ...made.worktree, runCwd } };
+}
+
+function isDirectory(p: string): boolean {
+  try { return statSync(p).isDirectory(); } catch { return false; }
 }
 
 export async function dispatch(
@@ -429,7 +451,7 @@ export async function dispatch(
     }
     // The root itself must still be cempala's own worktree directory, not a
     // link to somewhere else; then the run directory must resolve inside it.
-    if (!isOwnWorktree(worktree.path, worktree.repo, worktreesDir(cfg), canonicalize, isInside)
+    if (!isOwnWorktree(worktree.path, worktree.repo, worktreesDir(cfg), canonicalize, isInside, worktree.gitDir)
       || !isInside(validatedCwd, canonicalize(worktree.path))) {
       return {
         ok: false,
@@ -443,12 +465,12 @@ export async function dispatch(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
          completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
          continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null,
-         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null],
+         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null, worktree?.gitDir ?? null],
       );
       return true;
     } catch (err) {
