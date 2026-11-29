@@ -66,7 +66,10 @@ describe("resolver: how each agent is kept from writing", () => {
     expect(readOnlyProblem("opencode", false)).toContain("opencode");
     expect(readOnlyProblem("codex", true)).toContain("network");
     expect(readOnlyProblem("codex", false)).toBeNull();
-    expect(() => resolveAgentArgv(CFG, "opencode", "x", CWD, false, null, true)).toThrow();
+    // An OpenCode whose version cannot be read: read-only is refused outright.
+    const unknown = { ...CFG, agents: { ...CFG.agents, opencode: { exec_command: ["cempala-no-such-opencode", "run"] } } };
+    expect(readOnlyProblem("opencode", false, unknown)).toContain("opencode");
+    expect(() => resolveAgentArgv(unknown, "opencode", "x", CWD, false, null, true)).toThrow();
   });
 });
 

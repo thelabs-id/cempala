@@ -255,7 +255,8 @@ Every call is logged to `audit_log` with timing, args, and a short result summar
   | `codex` | `--sandbox read-only`; the OS sandbox refuses every write | `"sandboxed"` |
   | `claude` | only the `Read` tool exists; `Write`, `Edit` and `Bash` are removed and denied | `"tools_only"` |
   | `antigravity` | `--mode plan` | `"tools_only"` |
-  | `opencode` | not verified, so refused before launch (`read_only_unsupported`) | — |
+  | `opencode` 2.x | an allowlist policy: everything denied except `read`, `glob`, `grep` and `list` | `"tools_only"` |
+  | `opencode` 1.x, or a version Cempala can't read | not verified, so refused before launch (`read_only_unsupported`) | — |
 
   Each row was measured, not assumed: each agent was asked to create a file, restricted and unrestricted, and only the unrestricted runs wrote it. `codex` with `read_only` and `allow_network` together is refused too, because its read-only sandbox has no verified network switch.
 - **Cancel never kills a stranger.** A stored process ID can be reused by an unrelated program once the agent exits. `cancel_task` signals a process only with evidence it belongs to the task — the `CEMPALA_TASK_ID` marker every launched agent carries, an exact OS start-time match recorded at launch, or a live handle — and otherwise reports `terminated: false` instead of guessing. On macOS and Linux it stops the whole process group, not just the leader.
@@ -278,11 +279,12 @@ A `dispatch` that reached the point of spawning — a `completed`, `failed` or `
 |---|---|---|
 | `codex` | `"sandboxed"` — OS sandbox blocks egress | `"allowed"` |
 | `claude` | `"tools_only"` — web tools removed, but `Bash` can still `curl` | `"allowed"` |
-| `opencode` 1.x | `"tools_only"` — web tools and external paths denied, but Bash can still make network requests | `"allowed"` |
-| `opencode` 2.x | `"not_enforceable"` — **this version ignores the runtime policy Cempala passes it** (see below) | `"allowed"` |
+| `opencode` | `"tools_only"` — web tools and external paths denied, but Bash can still make network requests (2.x: run `--standalone`, see below) | `"allowed"` |
 | `antigravity` | `"not_enforceable"` — **the request could not be applied** | `"allowed"` |
 
-**OpenCode 2.x ignores Cempala's runtime policy.** Cempala gives OpenCode its permission policy (web tools, external paths and subagents denied) through `OPENCODE_CONFIG_CONTENT`. OpenCode 1.x applies it. OpenCode 2.x doesn't read it at all. Measured on 2.4.2: a policy of `"*": "deny"` still let `opencode run` write a file, a model set the same way didn't take effect, and `OPENCODE_CONFIG` is ignored too. So on 2.x Cempala reports `"not_enforceable"` instead of `"tools_only"`, refuses read-only runs, and `cempala --doctor` warns. Cempala reads the version from `opencode --version` once per server, and an unreadable version gets the cautious answer.
+**OpenCode 2.x needs `--standalone`.** Cempala gives OpenCode its permission policy (web tools, external paths and subagents denied) through `OPENCODE_CONFIG_CONTENT`. OpenCode 2.x runs a background service, and `opencode run` connects to it by default, so the configuration is whatever that service already loaded and the variable is never read. Measured on 2.4.2, without `--standalone` even `"*": "deny"` didn't stop a write. With `--standalone`, which gives the run a private server, the policy applies: `"*": "deny"` blocked every write and `webfetch: "deny"` blocked fetching. Cempala reads the version from `opencode --version` once per server and passes `--standalone` on 2.x. 1.x is run as before, and an unreadable version gets the cautious answer: `"not_enforceable"`, read-only refused, and a warning from `cempala --doctor`.
+
+One more thing 2.x needed: the child's `PWD`. Bun changes a child's working directory but not the `PWD` it inherits, and OpenCode 2.x trusts `PWD`, so it treated the Cempala server's directory as the project. Cempala now sets `PWD` to the task's directory for every agent it starts.
 
 Antigravity gets a fourth label because `agy` exposes no argv-level network switch: it has no counterpart to Codex's `network_access` config key or Claude's `--tools` / `--disallowedTools`. Its network reach is governed by the `read_url` and `execute_url` permissions in *your own* agy settings, which Cempala neither reads nor writes. `--sandbox` is still applied — it confines the commands the agent *runs* (`sandbox-exec` on macOS, `nsjail` on Linux, AppContainer on Windows) — but that isn't a guarantee about the agent's own reach, so it doesn't earn the `"sandboxed"` label.
 

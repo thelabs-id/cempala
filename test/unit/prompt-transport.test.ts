@@ -240,3 +240,18 @@ describe("dispatch enforces the one-hop limit (shared with mailbox delivery)", (
     }
   });
 });
+
+describe("the child's PWD names its real working directory", () => {
+  test("PWD is the cwd it was launched in, not the server's", async () => {
+    // Bun.spawn changes the directory but not the inherited PWD variable;
+    // an agent that trusts PWD (OpenCode 2.x) then works on the wrong
+    // project. spawnDetached sets it explicitly.
+    writeFileSync(join(dir, "pwd.js"), `console.log(JSON.stringify({ result: process.env.PWD ?? "" }));`);
+    const outputFile = join(dir, "pwd.log");
+    const h = spawnDetached({ argv: [process.execPath, join(dir, "pwd.js")], cwd, outputFile });
+    await h.exited;
+    const line = readFileSync(outputFile, "utf-8").trim();
+    expect((JSON.parse(line) as { result: string }).result).toBe(cwd);
+    expect(process.env.PWD ?? "").not.toBe(cwd);
+  });
+});

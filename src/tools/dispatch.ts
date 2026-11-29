@@ -612,7 +612,7 @@ export function classifyForExecution(
   // A read-only run the agent cannot enforce is refused here, before
   // launch, and recorded — never started on the hope it will not write.
   if (p.readOnly) {
-    const problem = readOnlyProblem(p.target_agent, p.allowNetwork);
+    const problem = readOnlyProblem(p.target_agent, p.allowNetwork, cfg);
     if (problem) {
       return { kind: "rejected", error: `${problem}; rejected before launch`, code: "read_only_unsupported", record: `rejected before launch: ${problem}` };
     }

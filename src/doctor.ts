@@ -219,8 +219,8 @@ async function agents(cfg: AppConfig): Promise<Check[]> {
     if (id === "opencode" && v.code === 0 && openCodePolicyForVersion(`${v.out} ${v.err}`) === "ignored") {
       out.push({
         level: "warn", area: "opencode policy",
-        message: "this OpenCode version ignores the runtime permission policy cempala passes it, so allow_network: false " +
-          "cannot remove its web tools (reported as not_enforceable) and read-only runs are refused",
+        message: "could not tell which OpenCode version this is, so cempala cannot vouch that its runtime permission " +
+          "policy applies: allow_network: false is reported as not_enforceable and read-only runs are refused",
       });
     }
   }
