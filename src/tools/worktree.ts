@@ -18,7 +18,7 @@
 // cannot change what runs.
 
 import { existsSync, mkdirSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, join } from "node:path";
 import { resolveExecutable } from "../platform/spawn.ts";
 
 export interface Worktree {
@@ -64,9 +64,14 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
   if (add.code !== 0) return { ok: false, error: `git worktree add failed: ${add.err || add.out}` };
 
   // The caller's position inside the repository, carried over, so a task
-  // that was asked to work in <repo>/src works in <worktree>/src.
-  const rel = relative(root, cwd);
-  return { ok: true, worktree: { path, branch, base: head.out, repo: root, runCwd: rel && !rel.startsWith("..") ? join(path, rel) : path } };
+  // that was asked to work in <repo>/src works in <worktree>/src. Asked of
+  // git, not computed by comparing path strings: on Windows the caller's
+  // path can arrive in 8.3 short form (C:\Users\RUNNER~1\…) while git
+  // reports the repository root in long form, and the two then look
+  // unrelated — the agent landed in the worktree root (caught in CI).
+  const prefix = git(["-C", cwd, "rev-parse", "--show-prefix"]);
+  const rel = prefix.code === 0 ? prefix.out.replace(/[\\/]+$/, "") : "";
+  return { ok: true, worktree: { path, branch, base: head.out, repo: root, runCwd: rel ? join(path, rel) : path } };
 }
 
 export type RemoveOutcome =
