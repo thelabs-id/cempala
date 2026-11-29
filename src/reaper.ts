@@ -16,15 +16,18 @@
 // sweep only ran inside check_task, AC-6 would pass even with no reaper
 // at all (FR-7 reconciles that one task on its own).
 
-import { readFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import type { DB } from "./db/client.ts";
+import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
-import { reconcileOutcome } from "./tools/agent-output.ts";
+import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
 // judgement there cannot drift apart into disagreeing about the same task.
 const STALE_AFTER_MS = ACTIVITY_GRACE_MS;
+/** Most rows one sweep (or one prune) handles; the rest wait for the next call. */
+export const SWEEP_BATCH = 25;
 const STALE_RESULT =
   "process exited without a recorded result — check output_file";
 
@@ -50,8 +53,12 @@ export function sweepStaleTasks(db: DB, now: number = Date.now()): SweepResult {
     `SELECT id, status, pid, pid_is_agent, started_at, output_file
        FROM tasks
       WHERE status = 'running'
-        AND (started_at IS NULL OR started_at <= ?)`,
-    [cutoff],
+        AND (started_at IS NULL OR started_at <= ?)
+      ORDER BY started_at
+      LIMIT ?`,
+    // Bounded per call: the sweep rides on every tool call, so a backlog of
+    // stale rows must be worked off a batch at a time, never all at once.
+    [cutoff, SWEEP_BATCH],
   );
 
   const details: SweepResult["details"] = [];
@@ -117,10 +124,45 @@ export function sweepStaleTasks(db: DB, now: number = Date.now()): SweepResult {
  * rather than plumbed through, exactly as task-liveness.ts does it.
  */
 function readStderrSibling(outputFile: string | null): string {
-  if (!outputFile) return "";
-  try {
-    return readFileSync(`${outputFile}.err`, "utf-8");
-  } catch {
-    return ""; // No stderr file; stdout is the source of truth.
+  return outputFile ? readCaptureTail(`${outputFile}.err`, STDERR_READ_LIMIT_BYTES) : "";
+}
+
+/**
+ * Opt-in output retention (`[server].output_retention_days`): delete the
+ * capture files of tasks that FINISHED more than that many days ago, a batch
+ * per call. Only files inside the configured output directory are touched —
+ * `output_file` comes from the database, and a value pointing anywhere else
+ * is left alone rather than trusted. The row keeps its result and loses only
+ * the path; the audit log is never touched.
+ */
+export function pruneOutputs(
+  db: DB,
+  opts: { outputDir: string; retentionDays: number | undefined },
+  now: number = Date.now(),
+): number {
+  const days = opts.retentionDays ?? 0;
+  if (days <= 0) return 0;
+  const cutoff = now - days * 24 * 60 * 60 * 1000;
+  const rows = db.all<{ id: string; output_file: string }>(
+    `SELECT id, output_file FROM tasks
+      WHERE status IN ('completed', 'failed', 'rejected')
+        AND completed_at IS NOT NULL AND completed_at < ?
+        AND output_file IS NOT NULL
+      ORDER BY completed_at
+      LIMIT ?`,
+    [cutoff, SWEEP_BATCH],
+  );
+  let pruned = 0;
+  for (const r of rows) {
+    if (isInside(r.output_file, opts.outputDir)) {
+      for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {
+        try { rmSync(f, { force: true }); } catch { /* still open on Windows: next pass */ }
+      }
+    }
+    // Cleared either way: a path outside the directory is not ours to
+    // delete, and a pruned one no longer names anything.
+    db.run(`UPDATE tasks SET output_file = NULL WHERE id = ? AND output_file = ?`, [r.id, r.output_file]);
+    pruned++;
   }
+  return pruned;
 }

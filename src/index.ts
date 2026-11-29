@@ -27,7 +27,7 @@ import { listTasks } from "./tools/list-tasks.ts";
 import { cancelTask } from "./tools/cancel-task.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
-import { sweepStaleTasks } from "./reaper.ts";
+import { sweepStaleTasks, pruneOutputs } from "./reaper.ts";
 import { appendAudit } from "./audit.ts";
 
 /**
@@ -514,6 +514,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
 
   // Run the reaper (FR-17) on every tool call.
   try { sweepStaleTasks(db); } catch { /* never fail a tool on reaper errors */ }
+  try {
+    pruneOutputs(db, { outputDir: cfg.server.output_dir, retentionDays: cfg.server.output_retention_days });
+  } catch { /* retention is housekeeping; it never fails a tool call */ }
   appendAudit(db, {
     tool: name,
     args: args ?? {},

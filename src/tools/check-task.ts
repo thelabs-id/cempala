@@ -5,9 +5,9 @@
 // exited but the row wasn't updated (edge case — e.g. server restarted),
 // reconcile from `output_file` and update the row.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import type { DB } from "../db/client.ts";
-import { parseAgentOutput, reconcileOutcome } from "./agent-output.ts";
+import { parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask } from "./task-liveness.ts";
 import type { Result } from "./send-message.ts";
 
@@ -100,14 +100,7 @@ export function checkTask(db: DB, input: CheckTaskInput): Result<CheckTaskOutput
       const settled = reconcileOutcome({
         resultText,
         exitCode,
-        readStderr: () => {
-          if (!row.output_file) return "";
-          try {
-            return readFileSync(`${row.output_file}.err`, "utf-8");
-          } catch {
-            return ""; // No stderr file; stdout is the source of truth.
-          }
-        },
+        readStderr: () => row.output_file ? readCaptureTail(`${row.output_file}.err`, STDERR_READ_LIMIT_BYTES) : "",
       });
       const finalStatus = settled.ok ? "completed" : "failed";
       const finalResult = settled.resultText;
@@ -169,12 +162,7 @@ function reconcileFromOutput(outputFile: string | null): { exitCode: number; res
   if (!outputFile || !existsSync(outputFile)) {
     return { exitCode: -1, resultText: NO_RESULT };
   }
-  let text = "";
-  try {
-    text = readFileSync(outputFile, "utf-8");
-  } catch {
-    return { exitCode: -1, resultText: NO_RESULT };
-  }
+  const text = readCaptureTail(outputFile);
   if (!text.trim()) return { exitCode: -1, resultText: "" };
 
   const { resultText, inferredExitCode } = parseAgentOutput(text);
