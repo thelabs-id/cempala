@@ -81,7 +81,13 @@ describe("dispatch and create_task", () => {
     mkdirSync(cwd, { recursive: true });
     writeFileSync(join(dir, "agent.js"), `console.log(JSON.stringify({ result: "looked" }));`);
     const agent = { exec_command: [process.execPath, join(dir, "agent.js")] };
-    const cfg: AppConfig = { ...base, trust: { ...base.trust, home_root: root }, agents: { codex: agent, claude: agent, antigravity: agent, opencode: agent } };
+    // An INSTALLED OpenCode whose version cannot be read: the case read-only
+    // refuses. (The fake agent is bun itself, whose --version would look
+    // like 1.x, so OpenCode gets a wrapper that answers --version with junk.)
+    const ocExe = process.platform === "win32" ? join(dir, "oc-unknown.cmd") : join(dir, "oc-unknown");
+    writeFileSync(ocExe, process.platform === "win32" ? "@echo off\r\necho unknown-build\r\n" : "#!/bin/sh\necho unknown-build\n", { mode: 0o755 });
+    const unknownOpenCode = { exec_command: [ocExe, "run"] };
+    const cfg: AppConfig = { ...base, trust: { ...base.trust, home_root: root }, agents: { codex: agent, claude: agent, antigravity: agent, opencode: unknownOpenCode } };
     return { cfg, cwd, cleanup: () => { for (const d of [dir, root]) rmSync(d, { recursive: true, force: true }); } };
   }
 

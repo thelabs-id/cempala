@@ -257,8 +257,8 @@ Every call is logged to `audit_log` with timing, args, and a short result summar
   | `codex` | `--sandbox read-only`; the OS sandbox refuses every write | `"sandboxed"` |
   | `claude` | only the `Read` tool exists; `Write`, `Edit` and `Bash` are removed and denied | `"tools_only"` |
   | `antigravity` | `--mode plan` | `"tools_only"` |
-  | `opencode` 2.x | an allowlist policy: everything denied except `read`, `glob`, `grep` and `list` | `"tools_only"` |
-  | `opencode` 1.x, or a version Cempala can't read | not verified, so refused before launch (`read_only_unsupported`) | — |
+  | `opencode` | an allowlist policy: everything denied except `read`, `glob`, `grep` and `list` (measured on 1.18.29 and 2.4.2) | `"tools_only"` |
+  | `opencode`, version Cempala can't read | can't be vouched for, so refused before launch (`read_only_unsupported`) | — |
 
   Each row was measured, not assumed: each agent was asked to create a file, restricted and unrestricted, and only the unrestricted runs wrote it. `codex` with `read_only` and `allow_network` together is refused too, because its read-only sandbox has no verified network switch.
 - **Cancel never kills a stranger.** A stored process ID can be reused by an unrelated program once the agent exits. `cancel_task` signals a process only with evidence it belongs to the task — the `CEMPALA_TASK_ID` marker every launched agent carries, an exact OS start-time match recorded at launch, or a live handle — and otherwise reports `terminated: false` instead of guessing. On macOS and Linux it stops the whole process group, not just the leader.
@@ -284,7 +284,7 @@ A `dispatch` that reached the point of spawning — a `completed`, `failed` or `
 | `opencode` | `"tools_only"` — web tools and external paths denied, but Bash can still make network requests (2.x: run `--standalone`, see below) | `"allowed"` |
 | `antigravity` | `"not_enforceable"` — **the request could not be applied** | `"allowed"` |
 
-**OpenCode 2.x needs `--standalone`.** Cempala gives OpenCode its permission policy (web tools, external paths and subagents denied) through `OPENCODE_CONFIG_CONTENT`. OpenCode 2.x runs a background service, and `opencode run` connects to it by default, so the configuration is whatever that service already loaded and the variable is never read. Measured on 2.4.2, without `--standalone` even `"*": "deny"` didn't stop a write. With `--standalone`, which gives the run a private server, the policy applies: `"*": "deny"` blocked every write and `webfetch: "deny"` blocked fetching. Cempala reads the version from `opencode --version` once per server and passes `--standalone` on 2.x. 1.x is run as before, and an unreadable version gets the cautious answer: `"not_enforceable"`, read-only refused, and a warning from `cempala --doctor`.
+**OpenCode 2.x needs `--standalone`.** Cempala gives OpenCode its permission policy (web tools, external paths and subagents denied) through `OPENCODE_CONFIG_CONTENT`. OpenCode 2.x runs a background service, and `opencode run` connects to it by default, so the configuration is whatever that service already loaded and the variable is never read. Measured on 2.4.2, without `--standalone` even `"*": "deny"` didn't stop a write. With `--standalone`, which gives the run a private server, the policy applies: `"*": "deny"` blocked every write and `webfetch: "deny"` blocked fetching. Cempala reads the version from `opencode --version` once per server and passes `--standalone` on 2.x. 1.x is run as before (re-measured on 1.18.29: the policy applies, and with `webfetch` denied it never fetched, though `bash` remains), and an unreadable version gets the cautious answer: `"not_enforceable"`, read-only refused, and a warning from `cempala --doctor`.
 
 One more thing 2.x needed: the child's `PWD`. Bun changes a child's working directory but not the `PWD` it inherits, and OpenCode 2.x trusts `PWD`, so it treated the Cempala server's directory as the project. Cempala now sets `PWD` to the task's directory for every agent it starts.
 
@@ -372,8 +372,18 @@ bun run test:uninstall      # uninstaller tests
 bun run test:integration    # exercises real Codex, Claude, and Antigravity CLIs
 # Set CEMPALA_OPENCODE_INTEGRATION=1 and CEMPALA_OPENCODE_MODEL=<provider/model>
 # to include the live OpenCode dispatch test (and ensure OpenCode is on PATH).
+bun run test:compat         # per-agent compatibility: re-run after upgrading any agent CLI
+#   (set CEMPALA_OPENCODE_MODEL=<provider/model> to include OpenCode)
 bun run build               # compile a binary for this platform
 ```
+
+**Re-run `bun run test:compat` whenever an agent CLI is upgraded.** It checks every installed agent against the real CLI:
+- a multi-line, `%`-bearing prompt arrives byte for byte;
+- read-only blocks a write while the same request without it writes, which shows the restriction did the work rather than a model refusing;
+- session resume keeps context;
+- the agent works in the task's directory.
+
+This is the check that would have caught OpenCode 1 → 2 silently ignoring Cempala's policy.
 
 Build all six platform targets, with a `checksums.txt` the installers can verify against:
 

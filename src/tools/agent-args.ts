@@ -78,11 +78,11 @@ export type ReadOnlyEnforcement = "sandboxed" | "tools_only";
 export function readOnlyProblem(agent: AgentId, allowNetwork: boolean, cfg?: AppConfig): string | null {
   if (agent === "opencode") {
     // Supported only where the allowlist policy was measured to hold:
-    // OpenCode 2.x run --standalone. On 1.x it was never measured, and an
-    // OpenCode that ignores the policy cannot be made read-only at all.
+    // OpenCode 1.x, and 2.x run --standalone. An OpenCode whose version
+    // cannot be read cannot be vouched for, so it cannot be made read-only.
     const rt = cfg ? openCodeRuntime(cfg.agents.opencode.exec_command[0] ?? "opencode") : null;
     if (!rt || !rt.readOnlyVerified) {
-      return "read-only runs are not available for this opencode: its write-blocking policy has only been verified on OpenCode 2.x";
+      return "read-only runs are not available for this opencode: its version could not be read, so its write-blocking policy cannot be vouched for";
     }
   }
   if (agent === "codex" && allowNetwork) {
@@ -642,7 +642,11 @@ export function openCodeRuntime(exe: string): OpenCodeRuntime {
 export function openCodeRuntimeForVersion(versionOutput: string): OpenCodeRuntime {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOutput);
   const major = m ? Number(m[1]) : NaN;
-  if (major === 1) return { policy: "applies", standalone: false, readOnlyVerified: false };
+  // 1.x: measured on 1.18.29 (in an isolated install, so it could not touch
+  // a 2.x install's data): the policy applies without any flag — deny-all
+  // blocked writes, and with webfetch denied it never called webfetch —
+  // and the read-only allowlist read a file and could not create one.
+  if (major === 1) return { policy: "applies", standalone: false, readOnlyVerified: true };
   if (major >= 2) return { policy: "applies", standalone: true, readOnlyVerified: true };
   // Unreadable: no flag we cannot vouch for, and no claim we cannot back.
   return { policy: "ignored", standalone: false, readOnlyVerified: false };
