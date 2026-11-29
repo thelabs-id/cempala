@@ -95,7 +95,7 @@ describe("continue_task", () => {
       const third = await continueTask(env.db, cfg, { task_id: next.data.task_id, prompt: "again", wait_seconds: 20 });
       expect(third.ok).toBe(true);
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("inherits read-only, and can never widen network or write access", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
@@ -113,7 +113,7 @@ describe("continue_task", () => {
         if (!r.ok) expect(r.code).toBe("continuation_widens");
       }
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("a continuation is judged like any dispatch: the prompt denylist still applies", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
@@ -124,7 +124,7 @@ describe("continue_task", () => {
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.code).toBe("denylist_prompt");
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("only a finished task with a recorded session can be continued", withEnv(async (env) => {
     env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, assigned_to) VALUES ('run', 'w', '/w', 'running', 'dispatch', 0, 'codex')`);

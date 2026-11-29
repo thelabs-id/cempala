@@ -468,6 +468,11 @@ export async function terminateTree(
     if (problem) return { confirmed: false, detail: problem };
     const p = spawn({ cmd: ["taskkill", "/PID", String(pid), "/T", "/F"], stdout: "pipe", stderr: "pipe" });
     const code = await p.exited;
+    // taskkill returns once termination has STARTED: TerminateProcess is
+    // asynchronous, and on a loaded machine the process can still answer for
+    // a moment. Checking at once reported a successful kill as unconfirmed
+    // (seen on a Windows CI runner), so give it a bounded moment to go.
+    if (code === 0) for (let i = 0; i < 30 && isAlive(pid); i++) await Bun.sleep(100);
     if (code !== 0 || isAlive(pid)) {
       const err = (await new Response(p.stderr).text()).trim();
       return { confirmed: false, detail: `taskkill could not stop pid ${pid}${err ? `: ${err}` : ""}` };

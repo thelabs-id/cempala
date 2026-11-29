@@ -69,7 +69,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
       const busy = removeTaskWorktree(env.db, { task_id: r.data.task_id });
       expect(!busy.ok && busy.code).toBe("invalid_state");
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("create_task delivers into the worktree", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
@@ -86,7 +86,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
         await Bun.sleep(100);
       }
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("a worktree made for a run that is then refused is discarded, branch and all", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
@@ -102,7 +102,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
       expect(rows.length).toBe(2);
       for (const row of rows) { expect(row.worktree_path).toBeNull(); same(row.cwd, repo); }
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("continue_task runs in the parent's worktree, keeps it in use, and refuses once it is gone", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
@@ -137,7 +137,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
       // The branch keeps the work.
       expect(git(repo, "branch", "--list", wt.branch)).toContain(wt.branch);
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 
   test("isolation cannot be set on a continuation", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
@@ -146,7 +146,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
         { resumeSessionId: "s", parentTaskId: "p" });
       expect(!r.ok && r.code).toBe("invalid_input");
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 });
 
 describe.skipIf(!HAS_GIT)("worktree retention", () => {
@@ -190,5 +190,5 @@ describe.skipIf(!HAS_GIT)("worktree retention", () => {
       pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now);
       expect(existsSync(foreign)).toBe(true);
     } finally { cleanup(); }
-  }));
+  }), 30_000);
 });
