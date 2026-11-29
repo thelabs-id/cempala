@@ -149,15 +149,16 @@ Each installer is idempotent, so re-running one to upgrade re-points every regis
 
 ### OpenCode MCP setup
 
-OpenCode can use all Cempala tools as a standard local MCP server, and the installer sets that up for you whenever the `opencode` CLI is on `PATH` — the same as Claude Code and Codex. **Restart OpenCode afterwards**, then check it with `opencode mcp list`.
+OpenCode can use all Cempala tools as a standard local MCP server, and the installer sets that up for you whenever the `opencode` CLI is on `PATH`, the same as Claude Code and Codex. **Restart OpenCode afterwards**, then check it with `opencode mcp list`. On OpenCode 2.4.2, `mcp list` reports "No MCP servers configured" even when Cempala is registered and working. The reliable check is a session that calls one of Cempala's tools.
 
 It registers by running the CLI's own command:
 
 ```sh
-opencode mcp add cempala -- /absolute/path/to/cempala
+opencode mcp add cempala -- /absolute/path/to/cempala            # OpenCode 1.x
+opencode mcp add cempala --global -- /absolute/path/to/cempala   # OpenCode 2.x
 ```
 
-which leaves this in `~/.config/opencode/opencode.jsonc` (or in an `opencode.json` you already had):
+On 2.x, `--global` matters. Without it, `mcp add` writes a *project* `opencode.json` into whatever directory you run it from. The installer passes `--global` whenever `opencode mcp add --help` offers it. 2.x writes the entry under `mcp.servers.cempala`, while 1.x writes it directly under `mcp.cempala`. 2.x reads both, and the uninstaller and `cempala --doctor` handle both. The 1.x layout looks like this in `~/.config/opencode/opencode.jsonc` (or in an `opencode.json` you already had):
 
 ```jsonc
 {

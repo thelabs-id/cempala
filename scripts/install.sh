@@ -613,7 +613,20 @@ register codex  "${bin_dir}/cempala"
 # JSONC and the CLI is the thing that knows how to edit it without
 # flattening it. Removal is the half OpenCode has no command for, and the
 # uninstaller handles that with `cempala --unregister-opencode`.
-register opencode "${bin_dir}/cempala"
+#
+# OpenCode 2.x changed the default: `mcp add` writes a PROJECT config — an
+# opencode.json in whatever directory the installer happens to run from —
+# unless given --global. That both littered the user's current folder and,
+# on a machine with only 2.x, left no global registration at all. 1.x has
+# no --global (it always wrote the global config), so the flag is passed
+# only when this OpenCode's own help offers it.
+opencode_flags=()
+if command -v opencode >/dev/null 2>&1 && opencode mcp add --help 2>&1 | grep -q -- '--global'; then
+  opencode_flags=(--global)
+fi
+# The ${arr[@]+...} form: bash 3.2 (macOS /bin/bash) treats an empty array
+# expansion as unbound under set -u.
+register opencode "${bin_dir}/cempala" ${opencode_flags[@]+"${opencode_flags[@]}"}
 
 # Antigravity has no `mcp add` subcommand — `agy --help` lists agent,
 # changelog, help, install, models, plugin and update, and the docs say to
