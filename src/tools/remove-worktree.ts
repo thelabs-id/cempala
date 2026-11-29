@@ -5,7 +5,7 @@
 
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
-import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeActiveTask } from "./worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeActiveTask, worktreeLiveProcess } from "./worktree.ts";
 
 export interface RemoveWorktreeInput {
   task_id: string;
@@ -48,6 +48,17 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
     const who = active.id === input.task_id ? `task ${input.task_id} is` : `task ${active.id}, in the same worktree, is`;
     return { ok: false as const, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
   };
+  // Settled is not stopped: a row can be completed while its agent (or
+  // something it started) still runs there. force discards changes; it
+  // does not kill.
+  const live = worktreeLiveProcess(db, row.worktree_path);
+  if (live) {
+    return {
+      ok: false,
+      error: `task ${live.id}'s process (pid ${live.pid}) may still be running in the worktree; cancel_task stops it, then remove the worktree`,
+      code: "process_running",
+    };
+  }
   // Claimed in the shared database before git touches anything, so a
   // continuation starting on another server cannot slip in between — see
   // claimWorktreeRemoval. The directory is touched ONLY under a claim; with

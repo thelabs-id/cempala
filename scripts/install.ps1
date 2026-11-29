@@ -56,13 +56,22 @@ $tmpdir = Join-Path $env:TEMP ("cempala-install-" + [Guid]::NewGuid().ToString("
 New-Item -ItemType Directory -Path $tmpdir -Force | Out-Null
 
 try {
+  # checksums.txt first: it lists what this release actually ships. Releases
+  # before v0.4.0 (reachable with CEMPALA_VERSION) have no native ARM64
+  # build, so an ARM64 machine pinned to one gets the x64 build instead,
+  # which Windows on ARM runs under emulation.
+  Invoke-WebRequest -Uri "${releaseUrl}/checksums.txt" -OutFile "${tmpdir}\checksums.txt" -UseBasicParsing
+  $checksumLines = Get-Content "${tmpdir}\checksums.txt"
+  if ($arch -eq "arm64" -and -not ($checksumLines | Where-Object { $_ -match "\s\*?cempala-windows-arm64\.exe$" })) {
+    $arch = "x64"
+    $asset = "cempala-windows-x64.exe"
+    Write-Host "-> $env:CEMPALA_VERSION has no native windows-arm64 build; installing the x64 build (runs under emulation)"
+  }
   Write-Host "-> downloading $asset ($env:CEMPALA_VERSION)"
   Invoke-WebRequest -Uri "${releaseUrl}/${asset}" -OutFile "${tmpdir}\${asset}" -UseBasicParsing
-  Invoke-WebRequest -Uri "${releaseUrl}/checksums.txt" -OutFile "${tmpdir}\checksums.txt" -UseBasicParsing
 
   # --- Verify the binary against checksums.txt BEFORE doing anything with it. ---
   Write-Host "-> verifying sha-256"
-  $checksumLines = Get-Content "${tmpdir}\checksums.txt"
   $expected = $null
   foreach ($line in $checksumLines) {
     if ($line -match "^[a-f0-9]+\s+\*?${asset}$") {

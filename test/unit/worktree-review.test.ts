@@ -446,3 +446,48 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
+  test("a worktree removed and re-added at the same path (same admin dir name) is not the original", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "readd000-task");
+      git(repo, "worktree", "remove", "--force", wt.path);
+      git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
+      // Git reused the admin directory name; only the owner marker tells them apart.
+      expect(git(wt.path, "rev-parse", "--absolute-git-dir").toLowerCase()).toBe(String(wt.gitDir).split("\\").join("/").toLowerCase());
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "readd000-task", worktree: { ...wt, runCwd: wt.path } });
+      expect(!r.ok && r.code).toBe("worktree_escape");
+      const rm = removeTaskWorktree(env.db, { task_id: "readd000-task", force: true });
+      expect(!rm.ok && rm.code).toBe("not_this_worktree");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a moved worktree whose replacement then vanished: the replacement's registration is not touched", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "movedel0-task");
+      const movedTo = join(repo, "..", "moved-away");
+      git(repo, "worktree", "move", wt.path, movedTo);
+      git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
+      rmSync(wt.path, { recursive: true, force: true });
+      const rm = removeTaskWorktree(env.db, { task_id: "movedel0-task", force: true });
+      expect(!rm.ok && rm.code).toBe("not_this_worktree");
+      expect(git(repo, "worktree", "list", "--porcelain")).toContain(basename(wt.path));
+      expect(existsSync(movedTo)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a settled task whose process still runs keeps its worktree, even with force", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "liveproc-task", Date.now());
+      env.db.run(`UPDATE tasks SET pid = ? WHERE id = 'liveproc-task'`, [process.pid]);
+      const rm = removeTaskWorktree(env.db, { task_id: "liveproc-task", force: true });
+      expect(!rm.ok && rm.code).toBe("process_running");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+});

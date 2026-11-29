@@ -17,11 +17,11 @@
 // pinning the repository, so a path with spaces or a hostile directory name
 // cannot change what runs.
 
-import { existsSync, lstatSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { DB } from "../db/client.ts";
 import { canonicalize } from "../security/paths.ts";
-import { basename, join } from "node:path";
-import { resolveExecutable } from "../platform/spawn.ts";
+import { basename, dirname, join } from "node:path";
+import { isAlive, resolveExecutable } from "../platform/spawn.ts";
 
 export interface Worktree {
   /** The worktree's root directory. */
@@ -77,10 +77,38 @@ export function commonGitDir(cwd: string): string | null {
 }
 
 /** Whether `path` is still the very worktree recorded as `gitDir` (true when none was recorded). */
+//
+// Identity is two facts, both written at creation and both read from files
+// git and cempala wrote — never by comparing a path cempala computed with
+// one git reports, which on Windows can differ in 8.3 short form:
+//   - the admin directory carries cempala's OWNER marker. Git deletes the
+//     admin directory when a worktree is removed, so a worktree later added
+//     at the same path — even one that reuses the same admin directory
+//     name — does not have it;
+//   - the worktree's own `.git` file points at that admin directory, so a
+//     worktree moved away and replaced at this path does not match.
 function sameWorktree(path: string, gitDir: string | null | undefined): boolean {
-  if (!gitDir) return true;
-  const now = git(["-C", path, "rev-parse", "--absolute-git-dir"]);
-  return now.code === 0 && canonicalize(now.out) === canonicalize(gitDir);
+  if (!gitDir) return true; // a row older than the identity columns
+  if (!existsSync(join(gitDir, OWNER_MARKER))) return false;
+  try {
+    const dotGit = readFileSync(join(path, ".git"), "utf-8").trim();
+    if (!dotGit.startsWith("gitdir:")) return false;
+    return canonicalize(dotGit.slice("gitdir:".length).trim()) === canonicalize(gitDir);
+  } catch { return false; }
+}
+
+/** The file in a worktree's admin directory that says cempala made it. */
+const OWNER_MARKER = "cempala-owner";
+
+/**
+ * Where git itself says the worktree of OUR admin directory lives (its
+ * `gitdir` file), or null when the admin directory is gone or not ours.
+ */
+function registeredPathOf(gitDir: string): string | null {
+  if (!existsSync(join(gitDir, OWNER_MARKER))) return null;
+  try {
+    return dirname(readFileSync(join(gitDir, "gitdir"), "utf-8").trim());
+  } catch { return null; }
 }
 
 /** The root of the git repository `cwd` is in, or why there is none. */
@@ -113,6 +141,9 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
   const prefix = git(["-C", cwd, "rev-parse", "--show-prefix"]);
   const rel = prefix.code === 0 ? prefix.out.replace(/[\\/]+$/, "") : "";
   const gitDir = git(["-C", path, "rev-parse", "--absolute-git-dir"]);
+  if (gitDir.code === 0) {
+    try { writeFileSync(join(gitDir.out, OWNER_MARKER), taskId); } catch { /* identity then falls back to the path checks */ }
+  }
   return {
     ok: true,
     worktree: { path, branch, base: head.out, repo: root, gitDir: gitDir.code === 0 ? gitDir.out : null, runCwd: rel ? join(path, rel) : path },
@@ -280,6 +311,21 @@ export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.
     [path, now - REMOVAL_CLAIM_STALE_MS]) != null; // bun:sqlite answers null, not undefined, for no row
 }
 
+/**
+ * A process recorded for a task in this worktree that may still be running
+ * there. A task's row can be settled before its agent exits — an agent that
+ * calls complete_task and keeps going, or something it started — so a
+ * terminal status is not enough to pull the directory out from under it.
+ * Only recent rows are asked: an old pid has likely been reused, and
+ * would block removal for no reason.
+ */
+export function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): { id: string; pid: number } | undefined {
+  const rows = db.all<{ id: string; pid: number }>(
+    `SELECT id, pid FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL AND coalesce(completed_at, started_at, created_at) >= ?`,
+    [path, now - 60 * 60 * 1000]);
+  return rows.find((r) => isAlive(r.pid));
+}
+
 /** Whether any task in this worktree is still active. */
 export function worktreeActiveTask(db: DB, path: string): { id: string; status: string } | undefined {
   return db.get<{ id: string; status: string }>(
@@ -326,15 +372,32 @@ export function removeWorktree(
     // THIS worktree, or git keeps the branch "checked out" there. Not
     // `git worktree prune`, which would drop every unreachable worktree in
     // the repository, including ones merely unavailable for a moment.
-    // Its registration can be the only thing still referencing commits made
-    // on a detached HEAD there; unregistering would orphan them.
-    if (!opts.force) {
-      const lost = registeredHeadUnreferenced(repo, path);
-      if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
+    //
+    // Which registration is ours comes from our own admin directory, not
+    // from the recorded path: another worktree may be registered at that
+    // path now. With no admin directory of ours left, nothing of ours is
+    // registered. (Rows older than the identity column use the path.)
+    let target: string | null = path;
+    if (opts.gitDir) {
+      target = existsSync(opts.gitDir) ? registeredPathOf(opts.gitDir) : null;
+      if (existsSync(opts.gitDir) && target === null) {
+        return { ok: false, error: `the worktree registration at ${opts.gitDir} is not the one this task made; not touched`, code: "not_this_worktree" };
+      }
+      if (target !== null && existsSync(target)) {
+        return { ok: false, error: `this task's worktree was moved to ${target}; not touched`, code: "not_this_worktree" };
+      }
     }
-    const rm = git(["-C", repo, "worktree", "remove", path]);
-    if (rm.code !== 0 && !/is not a working tree/i.test(rm.err)) {
-      return { ok: false, error: `could not unregister the missing worktree ${path}: ${rm.err || rm.out}`, code: "git_failed" };
+    if (target !== null) {
+      // Its registration can be the only thing still referencing commits
+      // made on a detached HEAD there; unregistering would orphan them.
+      if (!opts.force) {
+        const lost = registeredHeadUnreferenced(repo, target);
+        if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
+      }
+      const rm = git(["-C", repo, "worktree", "remove", target]);
+      if (rm.code !== 0 && !/is not a working tree/i.test(rm.err)) {
+        return { ok: false, error: `could not unregister the missing worktree ${target}: ${rm.err || rm.out}`, code: "git_failed" };
+      }
     }
   }
 
