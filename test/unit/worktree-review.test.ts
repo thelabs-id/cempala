@@ -14,13 +14,13 @@
 import { describe, test, expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { dispatch, requestedPath, worktreesDir } from "../../src/tools/dispatch.ts";
 import { createTask } from "../../src/tools/create-task.ts";
 import { removeTaskWorktree } from "../../src/tools/remove-worktree.ts";
-import { claimWorktreeRemoval, createWorktree, REMOVAL_CLAIM_STALE_MS } from "../../src/tools/worktree.ts";
+import { claimWorktreeRemoval, createWorktree, finishWorktreeRemoval, REMOVAL_CLAIM_STALE_MS } from "../../src/tools/worktree.ts";
 import { continueTask } from "../../src/tools/continue-task.ts";
 import { requestFingerprint } from "../../src/tools/request-key.ts";
 import { pruneWorktrees } from "../../src/reaper.ts";
@@ -153,7 +153,9 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
         { resumeSessionId: "sess-1", parentTaskId: "race0000-task", worktree: wt });
       expect(!r.ok && r.code).toBe("worktree_removed");
       expect(existsSync(join(wt.path, "agent-was-here.txt"))).toBe(false);
-      expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE status = 'rejected'`)?.n).toBe(1);
+      // Refused before anything was recorded or started. (A claim that lands
+      // between the check and the insert is caught by the re-check after it.)
+      expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE id != 'race0000-task' AND status != 'rejected'`)?.n).toBe(0);
     } finally { cleanup(); }
   }));
 
@@ -251,6 +253,99 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
       env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, worktree_path) VALUES ('late', 'w', ?, 'completed', 'dispatch', 0, 5000, ?)`, [wt.runCwd, wt.path]);
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now(), { idleBefore: 2000 })).toBe("busy");
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now(), { idleBefore: 9000 })).toBe("claimed");
+    } finally { cleanup(); }
+  }));
+});
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
+  test("a claim that lands between the check and the insert still stops the continuation", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "race1000-task");
+      // Simulates another server claiming the worktree at exactly the worst
+      // moment: right as this continuation's row is inserted.
+      env.db.run(`CREATE TEMP TRIGGER claim_mid_insert AFTER INSERT ON tasks WHEN NEW.parent_task_id = 'race1000-task'
+                  BEGIN UPDATE tasks SET worktree_removing_at = ${Date.now()} WHERE id = 'race1000-task'; END`);
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.runCwd, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "race1000-task", worktree: wt });
+      expect(!r.ok && r.code).toBe("worktree_removed");
+      expect(existsSync(join(wt.path, "agent-was-here.txt"))).toBe(false);
+      expect(env.db.get<{ s: string }>(`SELECT status AS s FROM tasks WHERE parent_task_id = 'race1000-task'`)?.s).toBe("rejected");
+    } finally { cleanup(); }
+  }));
+
+  test("making a worktree runs none of the repository's hooks", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const marker = join(repo, "..", "hook-ran");
+      const hooks = join(repo, ".git", "hooks");
+      for (const h of ["post-checkout", "reference-transaction"]) {
+        writeFileSync(join(hooks, h), `#!/bin/sh\necho ${h} >> "${marker.split("\\").join("/")}"\n`, { mode: 0o755 });
+      }
+      git(repo, "config", "core.hooksPath", ".git/hooks");
+      // Refused by the prompt policy AFTER the worktree was made and discarded.
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "now rm -rf build", cwd: repo, isolation: "worktree" });
+      expect(!r.ok && r.code).toBe("denylist_prompt");
+      const q = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
+      if (!q.ok) throw new Error(JSON.stringify(q));
+      expect(existsSync(marker)).toBe(false);
+      // Control: the hook is real, and git runs it when not told otherwise.
+      git(repo, "worktree", "add", "-q", "-b", "control", join(repo, "..", "control-wt"));
+      expect(existsSync(marker)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test.skipIf(!CAN_SYMLINK)("a worktree ROOT replaced by a link to the caller's checkout is refused", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "rootln00-task");
+      git(repo, "worktree", "remove", "--force", wt.path);
+      symlinkSync(repo, wt.path, "dir");
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "rootln00-task", worktree: { ...wt, runCwd: wt.path } });
+      expect(!r.ok && r.code).toBe("worktree_escape");
+      expect(existsSync(join(repo, "agent-was-here.txt"))).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test("a keyed retry of a continuation still gets its answer after the worktree is removed", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "keyed000-task");
+      const first = await continueTask(env.db, cfg, { task_id: "keyed000-task", prompt: "more", request_key: "c1", created_by: "claude", wait_seconds: 20 });
+      if (!first.ok || first.data.status !== "completed") throw new Error(JSON.stringify(first));
+      const gone = removeTaskWorktree(env.db, { task_id: "keyed000-task", force: true });
+      if (!gone.ok) throw new Error(JSON.stringify(gone));
+      expect(existsSync(wt.path)).toBe(false);
+      const retry = await continueTask(env.db, cfg, { task_id: "keyed000-task", prompt: "more", request_key: "c1", created_by: "claude" });
+      if (!retry.ok) throw new Error(JSON.stringify(retry));
+      expect(retry.data.status).toBe("duplicate");
+      expect(retry.data.task_id).toBe(first.data.task_id);
+    } finally { cleanup(); }
+  }));
+
+  test("removal is recorded only when the directory is really gone", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "finish00-task");
+      expect(finishWorktreeRemoval(env.db, wt.path, Date.now())).toBe(false);
+      expect(env.db.get<{ r: number | null }>(`SELECT worktree_removed_at AS r FROM tasks WHERE id = 'finish00-task'`)?.r).toBeNull();
+    } finally { cleanup(); }
+  }));
+
+  test("a worktree deleted by hand is unregistered alone; other worktrees' registrations stay", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const a = recorded(env, cfg, repo, "handdel1-task");
+      const b = recorded(env, cfg, repo, "handdel2-task");
+      rmSync(a.path, { recursive: true, force: true });
+      rmSync(b.path, { recursive: true, force: true });
+      const r = removeTaskWorktree(env.db, { task_id: "handdel1-task", delete_branch: true });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.data.branch_deleted).toBe(true);
+      const listed = git(repo, "worktree", "list", "--porcelain");
+      expect(listed).not.toContain(basename(a.path));
+      expect(listed).toContain(basename(b.path));
     } finally { cleanup(); }
   }));
 });

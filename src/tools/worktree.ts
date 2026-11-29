@@ -17,7 +17,7 @@
 // pinning the repository, so a path with spaces or a hostile directory name
 // cannot change what runs.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import type { DB } from "../db/client.ts";
 import { basename, join } from "node:path";
 import { resolveExecutable } from "../platform/spawn.ts";
@@ -37,10 +37,27 @@ export interface Worktree {
 
 interface Git { code: number; out: string; err: string }
 
+/**
+ * Hooks are switched off for every git command cempala runs. `worktree add`
+ * runs the repository's post-checkout hook and creating or deleting a branch
+ * runs reference-transaction — repository-controlled code, executed by the
+ * SERVER, outside any agent sandbox, before (or without) the prompt policy
+ * ever judging the run. A hooks path that does not exist disables them all,
+ * and `-c` on the command line overrides one the repository sets itself
+ * (measured). Checkout filters such as git-lfs are left alone: a filter's
+ * command comes from the user's own git config, not from repository content.
+ *
+ * The path is BENEATH a regular file — this process's own executable — so
+ * nothing can ever create it as a directory. (A "nonexistent" directory in
+ * a shared temp folder could be created by another local user, whose hooks
+ * would then run.)
+ */
+const NO_HOOKS = join(process.execPath, "no-git-hooks");
+
 function git(args: string[]): Git {
   const exe = resolveExecutable("git");
   if (!exe) return { code: -1, out: "", err: "git is not on PATH" };
-  const r = Bun.spawnSync({ cmd: [exe, ...args], stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+  const r = Bun.spawnSync({ cmd: [exe, "-c", `core.hooksPath=${NO_HOOKS}`, ...args], stdout: "pipe", stderr: "pipe", timeout: 60_000 });
   return { code: r.exitCode ?? -1, out: r.stdout.toString().trim(), err: r.stderr.toString().trim() };
 }
 
@@ -168,9 +185,30 @@ export function releaseWorktreeClaim(db: DB, path: string, at: number): void {
   db.run(`UPDATE tasks SET worktree_removing_at = NULL WHERE worktree_path = ? AND worktree_removing_at = ?`, [path, at]);
 }
 
-/** Record that the worktree is gone: every task in it, claim cleared. */
-export function finishWorktreeRemoval(db: DB, path: string, at: number): void {
+/**
+ * Record that the worktree is gone: every task in it, claim cleared — but
+ * only if it IS gone. Whoever calls this, and whether or not its claim was
+ * taken over meanwhile, the record then states a fact about the disk rather
+ * than an intention; a directory still there stays unmarked.
+ */
+export function finishWorktreeRemoval(db: DB, path: string, at: number): boolean {
+  if (existsSync(path)) return false;
   db.run(`UPDATE tasks SET worktree_removed_at = ?, worktree_removing_at = NULL WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [at, path]);
+  return true;
+}
+
+/**
+ * Whether `path` is a real directory (not a symlink or junction) that
+ * resolves inside cempala's worktrees directory. Checked before a
+ * continuation runs: if the worktree ROOT had been replaced by a link to the
+ * caller's checkout, every path "inside the worktree" would resolve there
+ * too, and a containment check relative to the root would pass.
+ */
+export function isOwnWorktree(path: string, worktreesRoot: string, canon: (p: string) => string, inside: (p: string, r: string) => boolean): boolean {
+  try {
+    if (lstatSync(path).isSymbolicLink()) return false;
+  } catch { return false; }
+  return inside(canon(path), canon(worktreesRoot));
 }
 
 /** Whether the worktree is removed, or a live removal claim is on it. */
@@ -215,9 +253,14 @@ export function removeWorktree(
   }
 
   else if (repo && opts.touchDirectory !== false) {
-    // Gone from disk without git being told (deleted by hand): forget the
-    // registration, or git keeps the branch "checked out" there.
-    git(["-C", repo, "worktree", "prune"]);
+    // Gone from disk without git being told (deleted by hand): unregister
+    // THIS worktree, or git keeps the branch "checked out" there. Not
+    // `git worktree prune`, which would drop every unreachable worktree in
+    // the repository, including ones merely unavailable for a moment.
+    const rm = git(["-C", repo, "worktree", "remove", path]);
+    if (rm.code !== 0 && !/is not a working tree/i.test(rm.err)) {
+      return { ok: false, error: `could not unregister the missing worktree ${path}: ${rm.err || rm.out}`, code: "git_failed" };
+    }
   }
 
   let branchDeleted = false;

@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, discardWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
+import { createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -321,14 +321,8 @@ export async function dispatch(
   // only there. Its directory is re-resolved now, so a path inside the
   // worktree replaced by a symlink since the first run cannot take the
   // agent somewhere else.
+  // (Checked below, after a keyed retry has had its answer.)
   let worktree: Worktree | null = continuation?.worktree ?? null;
-  if (worktree && !isInside(validatedCwd, canonicalize(worktree.path))) {
-    return {
-      ok: false,
-      error: `${input.cwd} now resolves to ${validatedCwd}, outside worktree ${worktree.path}; a continuation runs only inside its worktree`,
-      code: "worktree_escape",
-    };
-  }
   // Judge FIRST, then record the row already carrying its verdict.
   //
   // The row is never visible in an unjudged state, because it does not
@@ -410,6 +404,29 @@ export async function dispatch(
   };
   const duplicate = answerDuplicate();
   if (duplicate) return duplicate;
+
+  // A continuation into an existing worktree. After the duplicate lookup, so
+  // a keyed retry of a continuation that already ran still gets its
+  // recorded answer once the worktree has been cleaned up.
+  if (worktree) {
+    if (worktreeRemovalClaimed(db, worktree.path) || !existsSync(worktree.path)) {
+      return {
+        ok: false,
+        error: `worktree ${worktree.path} has been removed; its branch ${worktree.branch} keeps the work — start a new task for a follow-up`,
+        code: "worktree_removed",
+      };
+    }
+    // The root itself must still be cempala's own worktree directory, not a
+    // link to somewhere else; then the run directory must resolve inside it.
+    if (!isOwnWorktree(worktree.path, worktreesDir(cfg), canonicalize, isInside)
+      || !isInside(validatedCwd, canonicalize(worktree.path))) {
+      return {
+        ok: false,
+        error: `${input.cwd} now resolves to ${validatedCwd}, which is not inside worktree ${worktree.path} as cempala made it; a continuation runs only inside its own worktree`,
+        code: "worktree_escape",
+      };
+    }
+  }
 
   /** Insert the judged row. False when a concurrent retry with this key got there first. */
   const record = (status: string, result: string | null, completed: boolean): boolean => {

@@ -26,7 +26,6 @@ import type { Result } from "./send-message.ts";
 import type { AgentId } from "./agent-args.ts";
 import { dispatch, type DispatchDuplicate, type DispatchOutput } from "./dispatch.ts";
 import { extractAgentSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
-import { existsSync } from "node:fs";
 
 export interface ContinueTaskInput {
   /** The finished task whose agent session to continue. */
@@ -134,13 +133,9 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   const wt = parent.worktree_path && parent.worktree_branch && parent.worktree_base && parent.worktree_repo
     ? { path: parent.worktree_path, branch: parent.worktree_branch, base: parent.worktree_base, repo: parent.worktree_repo, runCwd: parent.cwd }
     : null;
-  if (wt && (parent.worktree_removed_at !== null || !existsSync(wt.path))) {
-    return {
-      ok: false,
-      error: `task ${parent.id} ran in worktree ${wt.path}, which has been removed; its branch ${wt.branch} keeps the work — start a new task for a follow-up`,
-      code: "worktree_removed",
-    };
-  }
+  // Whether it still exists is dispatch's call, AFTER its keyed-retry
+  // lookup: a retry of a continuation that already ran must get its
+  // recorded answer even once the worktree is gone.
   const allowNetwork = input.allow_network ?? parentAllowedNetwork;
   const readOnly = input.read_only ?? parentReadOnly;
 
