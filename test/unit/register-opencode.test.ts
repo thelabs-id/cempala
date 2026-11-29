@@ -12,6 +12,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, lstatSync } from "node:fs";
+import { CAN_SYMLINK } from "./_helpers.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -421,7 +422,7 @@ describe("unregisterFromOpenCode — on disk", () => {
     }
   });
 
-  test("a symlinked config is written THROUGH, staying a symlink", () => {
+  test.skipIf(!CAN_SYMLINK)("a symlinked config is written THROUGH, staying a symlink", () => {
     // Preserving symlinks is the stated reason for reusing
     // writeBackPreservingLinks; a config symlinked into a dotfiles repo is
     // the case that proves it.

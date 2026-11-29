@@ -40,14 +40,24 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
     return { ok: false, error: `task ${input.task_id} did not run in a worktree`, code: "no_worktree" };
   }
   // Removing a worktree an agent is still working in would pull the floor
-  // out from under it.
-  if (["pending", "claimed", "running"].includes(row.status)) {
-    return { ok: false, error: `task ${input.task_id} is ${row.status}; cancel it or let it finish first`, code: "invalid_state" };
+  // out from under it — and a continuation works in its parent's worktree,
+  // so every task recorded in it counts, not only this one.
+  const active = db.get<{ id: string; status: string }>(
+    `SELECT id, status FROM tasks WHERE worktree_path = ? AND status IN ('pending', 'claimed', 'running') LIMIT 1`,
+    [row.worktree_path]);
+  if (active) {
+    const who = active.id === input.task_id ? `task ${input.task_id} is` : `task ${active.id}, in the same worktree, is`;
+    return { ok: false, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
   }
   const r = removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
     deleteBranch: input.delete_branch === true,
     force: input.force === true,
   });
+  // The worktree is gone even when the branch was kept (unmerged_branch):
+  // record that on every task that ran in it.
+  if (r.ok || r.code === "unmerged_branch") {
+    db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [Date.now(), row.worktree_path]);
+  }
   if (!r.ok) return { ok: false, error: r.error, code: r.code };
   return {
     ok: true,

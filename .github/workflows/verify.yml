@@ -138,11 +138,11 @@ jobs:
             asset: cempala-darwin-arm64
           - os: windows-latest
             asset: cempala-windows-x64.exe
-          # windows-arm64 has no entry because there is no second Windows
-          # architecture to test it on here. GitHub does offer a `windows-11-arm`
-          # runner for public repositories; add it as another entry once you
-          # have confirmed it is available to this repo, and drop the ARM64
-          # emulation fallback in scripts/install.ps1 at the same time.
+          # Native Windows on ARM. `windows-11-arm` is offered to public
+          # repositories; it is what lets install.ps1 give ARM64 its own asset
+          # instead of the x64 build under emulation.
+          - os: windows-11-arm
+            asset: cempala-windows-arm64.exe
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

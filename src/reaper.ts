@@ -21,6 +21,7 @@ import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
+import { removeWorktree } from "./tools/worktree.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
@@ -165,4 +166,63 @@ export function pruneOutputs(
     pruned++;
   }
   return pruned;
+}
+
+/** Most worktrees one pass touches with git; the rest wait for the next. */
+const WORKTREE_BATCH = 5;
+/** Worktrees found dirty by this process: left alone, not re-asked every pass. */
+const dirtyWorktrees = new Set<string>();
+
+/**
+ * Opt-in worktree retention (`[server].worktree_retention_days`): remove the
+ * git worktree of an isolated task once every task recorded in it finished
+ * more than that many days ago. Never loses work: a worktree with
+ * uncommitted changes is skipped (left for remove_worktree), the branch is
+ * always kept, and only paths inside cempala's own worktrees directory are
+ * touched — `worktree_path` comes from the database and is not trusted to
+ * point anywhere else. Returns the number of worktrees marked removed.
+ */
+export function pruneWorktrees(
+  db: DB,
+  opts: { worktreesDir: string; retentionDays: number | undefined },
+  now: number = Date.now(),
+): number {
+  const days = opts.retentionDays ?? 0;
+  if (days <= 0) return 0;
+  const cutoff = now - days * 24 * 60 * 60 * 1000;
+  // One row per worktree: a continuation works in its parent's worktree, so
+  // the worktree is idle only when ALL its tasks are finished, and old only
+  // when the LAST of them is.
+  const rows = db.all<{ path: string; branch: string; repo: string | null }>(
+    `SELECT worktree_path AS path, max(worktree_branch) AS branch, max(worktree_repo) AS repo
+       FROM tasks
+      WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL
+      GROUP BY worktree_path
+     HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running', 'needs_approval') THEN 1 ELSE 0 END) = 0
+        AND max(coalesce(completed_at, created_at)) < ?
+      ORDER BY max(coalesce(completed_at, created_at))
+      LIMIT 200`,
+    [cutoff],
+  );
+  let removed = 0;
+  let touched = 0;
+  for (const w of rows) {
+    if (touched >= WORKTREE_BATCH) break;
+    if (dirtyWorktrees.has(w.path)) continue;
+    if (!isInside(w.path, opts.worktreesDir)) {
+      // Not ours to delete; stop considering it.
+      db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [now, w.path]);
+      continue;
+    }
+    touched++;
+    const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false });
+    if (!out.ok) {
+      // Dirty, or git refused: someone's work, or something to look at by hand.
+      dirtyWorktrees.add(w.path);
+      continue;
+    }
+    db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [now, w.path]);
+    removed++;
+  }
+  return removed;
 }

@@ -24,7 +24,8 @@ import { AGENT_IDS } from "../config.ts";
 import { canonicalize } from "../security/paths.ts";
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
-import { classifyForRecord, classifyForExecution, requestedPath } from "./dispatch.ts";
+import { classifyForRecord, classifyForExecution, requestedPath, prepareWorktree, type WorktreeInfo } from "./dispatch.ts";
+import { discardWorktree, type Worktree } from "./worktree.ts";
 import type { RecordVerdict, ExecutableVerdict } from "./dispatch.ts";
 import type { AgentId, NetworkEnforcement } from "./agent-args.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
@@ -50,6 +51,12 @@ export interface CreateTaskInput {
   request_key?: string | null;
   /** Deliver it as a read-only run (enforced, or refused before launch). */
   read_only?: boolean | null;
+  /**
+   * "worktree": the task is worked in a new git worktree on its own branch,
+   * made when the task is created — so a delivered agent and anyone who
+   * claims it by hand both work there, never in the caller's tree.
+   */
+  isolation?: "worktree" | null;
 }
 
 /**
@@ -114,7 +121,7 @@ export type TaskDelivery =
     };
 
 export type CreateTaskOutput =
-  | ({ status: "pending" | "running" | "failed" | "claimed" | "completed"; task_id: string; cwd: string } & TaskDelivery)
+  | ({ status: "pending" | "running" | "failed" | "claimed" | "completed"; task_id: string; cwd: string; worktree?: WorktreeInfo } & TaskDelivery)
   // `reason` distinguishes "approve this path" from "narrow the cwd"
   // — see the matching comment on DispatchOutput.
   | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist"; deduplicated?: true }
@@ -166,6 +173,9 @@ export function createTask(
   if (input.read_only !== undefined && input.read_only !== null && typeof input.read_only !== "boolean") {
     return { ok: false, error: `read_only must be a boolean (got ${typeof input.read_only})`, code: "invalid_input" };
   }
+  if (input.isolation !== undefined && input.isolation !== null && input.isolation !== "worktree") {
+    return { ok: false, error: `isolation must be "worktree" when given (got ${JSON.stringify(input.isolation)})`, code: "invalid_input" };
+  }
   if (input.deliver !== undefined && input.deliver !== null && typeof input.deliver !== "boolean") {
     return {
       ok: false,
@@ -184,7 +194,8 @@ export function createTask(
   // resolution) so audit queries read the validated location, not whatever
   // relative path the caller typed — and so the path that is judged, the
   // path that is recorded and the path any spawn runs in are one string.
-  const validatedCwd = canonicalize(input.cwd);
+  // `let`: with worktree isolation the task moves into its worktree.
+  let validatedCwd = canonicalize(input.cwd);
 
   // Idempotency — see request-key.ts. Answered before anything is judged,
   // recorded or started, so a retry has no side effects.
@@ -197,6 +208,7 @@ export function createTask(
   const fingerprint = requestFingerprint({
     via: "mailbox", description: input.description, assigned_to: input.assigned_to ?? null,
     cwd: requestedPath(input.cwd), deliver: input.deliver !== false, read_only: input.read_only === true,
+    isolation: input.isolation ?? null,
   });
   const answerDuplicate = (): Result<CreateTaskOutput> | null => {
     if (requestKey === null) return null;
@@ -242,6 +254,42 @@ export function createTask(
   const duplicate = answerDuplicate();
   if (duplicate) return duplicate;
 
+  // Worktree isolation. The ORIGINAL location is judged first, as in
+  // dispatch (prepareWorktree): a refused location gets no worktree and is
+  // recorded below on its own verdict, exactly as without isolation.
+  let worktree: Worktree | null = null;
+  const originCwd = validatedCwd;
+  if (input.isolation === "worktree") {
+    const prep = prepareWorktree(db, cfg, validatedCwd, id);
+    if (prep.kind === "failed") {
+      const why = `worktree isolation failed: ${prep.error}`;
+      try {
+        db.run(
+          `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint)
+           VALUES (?, ?, ?, ?, ?, 'rejected', 'mailbox', ?, ?, ?, ?, ?)`,
+          [id, input.description, input.created_by, input.assigned_to ?? null, validatedCwd, createdAt, why, Date.now(),
+           requestKey, requestKey === null ? null : fingerprint]);
+      } catch (err) {
+        if (!isRequestKeyCollision(err)) throw err;
+        return answerDuplicate() ?? { ok: false, error: "request_key collided but no task holds it", code: "invalid_state" };
+      }
+      return { ok: false, error: why, code: "worktree_failed" };
+    }
+    if (prep.kind === "made") {
+      worktree = prep.worktree;
+      validatedCwd = canonicalize(worktree.runCwd);
+    }
+  }
+  const worktreeInfo = worktree ? { path: worktree.path, branch: worktree.branch, base: worktree.base } : undefined;
+  // A worktree made for this call that no row will ever point at — refused
+  // after all, or beaten by a retry — is removed again; see dispatch.
+  const discardFresh = () => {
+    if (!worktree) return;
+    discardWorktree(worktree);
+    worktree = null;
+    validatedCwd = originCwd;
+  };
+
   // Decided before classification, because whether this task will be run
   // decides whether the prompt rules apply to it at all.
   const why = whyNotDeliver(cfg, input, validatedCwd);
@@ -279,10 +327,11 @@ export function createTask(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint)
-         VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, worktree_path, worktree_branch, worktree_base, worktree_repo)
+         VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.description, input.created_by, input.assigned_to ?? null, validatedCwd, status, createdAt,
-         result, completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint],
+         result, completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
+         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null],
       );
       return true;
     } catch (err) {
@@ -295,10 +344,12 @@ export function createTask(
     answerDuplicate() ?? { ok: false, error: "request_key collided but no task holds it", code: "invalid_state" };
 
   if (verdict.kind === "rejected") {
+    discardFresh();
     if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
+    discardFresh();
     if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
@@ -307,11 +358,11 @@ export function createTask(
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) return lostRace();
+  if (!record("pending", null, false)) { discardFresh(); return lostRace(); }
 
   // Allowed. The row exists and is claimable; now try to DELIVER it.
   if (why) {
-    return { ok: true, data: { status: "pending", task_id: id, cwd: validatedCwd, delivery: "queued", reason: why } };
+    return { ok: true, data: { status: "pending", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "queued", reason: why } };
   }
 
   // Run the assignee on this row, under dispatch's own policy — see
@@ -371,7 +422,7 @@ export function createTask(
     return {
       ok: true,
       data: {
-        status: row.status, task_id: id, cwd: validatedCwd, delivery: "queued",
+        status: row.status, task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "queued",
         reason: "settled_elsewhere", detail: row.result ?? undefined,
       },
     };
@@ -392,7 +443,7 @@ export function createTask(
     return {
       ok: true,
       data: {
-        status: "failed", task_id: id, cwd: validatedCwd, delivery: "dispatched",
+        status: "failed", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "dispatched",
         detail: row.result ?? undefined, network_enforcement: executable.network_enforcement,
       },
     };
@@ -404,7 +455,7 @@ export function createTask(
   if (row?.status === "claimed") {
     return {
       ok: true,
-      data: { status: "claimed", task_id: id, cwd: validatedCwd, delivery: "queued", reason: "claimed_elsewhere" },
+      data: { status: "claimed", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "queued", reason: "claimed_elsewhere" },
     };
   }
 
@@ -415,7 +466,7 @@ export function createTask(
   if (row?.status === "pending") {
     return {
       ok: true,
-      data: { status: "pending", task_id: id, cwd: validatedCwd, delivery: "queued", reason: "start_failed" },
+      data: { status: "pending", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "queued", reason: "start_failed" },
     };
   }
 
@@ -426,7 +477,7 @@ export function createTask(
     return {
       ok: true,
       data: {
-        status: "completed", task_id: id, cwd: validatedCwd, delivery: "dispatched",
+        status: "completed", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "dispatched",
         detail: row.result ?? undefined, network_enforcement: executable.network_enforcement,
       },
     };
@@ -436,7 +487,7 @@ export function createTask(
     return {
       ok: true,
       data: {
-        status: "running", task_id: id, cwd: validatedCwd, delivery: "dispatched",
+        status: "running", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "dispatched",
         network_enforcement: executable.network_enforcement,
       },
     };

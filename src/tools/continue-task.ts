@@ -26,6 +26,7 @@ import type { Result } from "./send-message.ts";
 import type { AgentId } from "./agent-args.ts";
 import { dispatch, type DispatchDuplicate, type DispatchOutput } from "./dispatch.ts";
 import { extractAgentSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
+import { existsSync } from "node:fs";
 
 export interface ContinueTaskInput {
   /** The finished task whose agent session to continue. */
@@ -53,6 +54,11 @@ interface Parent {
   agent_session_id: string | null;
   network_enforcement: string | null;
   read_only_enforcement: string | null;
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  worktree_base: string | null;
+  worktree_repo: string | null;
+  worktree_removed_at: number | null;
 }
 
 export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskInput): Promise<Result<ContinueTaskOutput>> {
@@ -67,7 +73,8 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   }
 
   const parent = db.get<Parent>(
-    `SELECT id, status, assigned_to, cwd, output_file, agent_session_id, network_enforcement, read_only_enforcement
+    `SELECT id, status, assigned_to, cwd, output_file, agent_session_id, network_enforcement, read_only_enforcement,
+            worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_removed_at
        FROM tasks WHERE id = ?`, [input.task_id]);
   if (!parent) return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
 
@@ -121,6 +128,19 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
       code: "continuation_widens",
     };
   }
+  // An isolated task is continued in its own worktree — never silently
+  // somewhere else. Once that worktree is gone, so is the place the session
+  // worked in.
+  const wt = parent.worktree_path && parent.worktree_branch && parent.worktree_base && parent.worktree_repo
+    ? { path: parent.worktree_path, branch: parent.worktree_branch, base: parent.worktree_base, repo: parent.worktree_repo, runCwd: parent.cwd }
+    : null;
+  if (wt && (parent.worktree_removed_at !== null || !existsSync(wt.path))) {
+    return {
+      ok: false,
+      error: `task ${parent.id} ran in worktree ${wt.path}, which has been removed; its branch ${wt.branch} keeps the work — start a new task for a follow-up`,
+      code: "worktree_removed",
+    };
+  }
   const allowNetwork = input.allow_network ?? parentAllowedNetwork;
   const readOnly = input.read_only ?? parentReadOnly;
 
@@ -134,7 +154,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
     allow_network: allowNetwork,
     read_only: readOnly,
     allowed_tools: input.allowed_tools,
-  }, { resumeSessionId: sessionId, parentTaskId: parent.id });
+  }, { resumeSessionId: sessionId, parentTaskId: parent.id, ...(wt ? { worktree: wt } : {}) });
   if (!r.ok) return r;
   return { ok: true, data: { ...r.data, parent_task_id: parent.id } };
 }

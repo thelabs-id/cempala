@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, type Worktree } from "./worktree.ts";
+import { createWorktree, discardWorktree, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -133,6 +133,36 @@ export interface DispatchContinuation {
   resumeSessionId: string;
   /** The task being continued, recorded as this one's parent. */
   parentTaskId: string;
+  /**
+   * The worktree the parent ran in, if it was isolated. The continuation
+   * runs there too and records it, so it shows on the new row and
+   * remove_worktree knows the worktree is still in use.
+   */
+  worktree?: Worktree;
+}
+
+/** Where worktree-isolated tasks get their worktrees: beside the database. */
+export function worktreesDir(cfg: AppConfig): string {
+  return join(dirname(cfg.server.db_path), "worktrees");
+}
+
+export type WorktreePrep =
+  | { kind: "made"; worktree: Worktree }
+  /** The ORIGINAL location is not allowed: no worktree was made. */
+  | { kind: "refused"; verdict: Exclude<RecordVerdict, { kind: "allowed" }> }
+  | { kind: "failed"; error: string };
+
+/**
+ * Judge the original location, and only if it is allowed make a worktree
+ * of it. Creating a worktree must never be a way around the trust boundary
+ * — a repository on a denylisted or unapproved path does not get a fresh
+ * copy under ~/.cempala to run in. Shared by dispatch and create_task.
+ */
+export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskId: string): WorktreePrep {
+  const origin = classifyForRecord(db, cfg, originCwd);
+  if (origin.kind !== "allowed") return { kind: "refused", verdict: origin };
+  const made = createWorktree(originCwd, taskId, worktreesDir(cfg));
+  return made.ok ? { kind: "made", worktree: made.worktree } : { kind: "failed", error: made.error };
 }
 
 export async function dispatch(
@@ -250,7 +280,11 @@ export async function dispatch(
   if (input.isolation !== undefined && input.isolation !== null && input.isolation !== "worktree") {
     return { ok: false, error: `isolation must be "worktree" when given (got ${JSON.stringify(input.isolation)})`, code: "invalid_input" };
   }
-  let worktree: Worktree | null = null;
+  if (input.isolation === "worktree" && continuation) {
+    return { ok: false, error: "a continuation runs where its parent ran; isolation cannot be set on it", code: "invalid_input" };
+  }
+  // A continuation of an isolated task runs in the same worktree.
+  let worktree: Worktree | null = continuation?.worktree ?? null;
   // Judge FIRST, then record the row already carrying its verdict.
   //
   // The row is never visible in an unjudged state, because it does not
@@ -365,29 +399,39 @@ export async function dispatch(
     return { ok: false, error: why, code: "nested_dispatch" };
   }
 
-  // Worktree isolation. The ORIGINAL location is judged first: creating a
-  // worktree must never be a way around the trust boundary — a repository
-  // on a denylisted or unapproved path does not get a fresh copy under
-  // ~/.cempala to run in. Only then is the worktree made, and the run is
-  // judged and executed there like any other.
+  // Worktree isolation: the original location is judged first (see
+  // prepareWorktree); then the run is judged and executed in the worktree
+  // like any other.
+  let freshWorktree = false;
+  const originCwd = validatedCwd;
   if (input.isolation === "worktree") {
-    const origin = classifyForRecord(db, cfg, validatedCwd);
-    if (origin.kind === "rejected") {
-      if (!record("rejected", origin.record, true)) return lostRace();
-      return { ok: false, error: origin.error, code: origin.code };
-    }
-    if (origin.kind === "needs_approval") {
+    const prep = prepareWorktree(db, cfg, validatedCwd, id);
+    if (prep.kind === "refused") {
+      if (prep.verdict.kind === "rejected") {
+        if (!record("rejected", prep.verdict.record, true)) return lostRace();
+        return { ok: false, error: prep.verdict.error, code: prep.verdict.code };
+      }
       if (!record("needs_approval", null, false)) return lostRace();
-      return { ok: true, data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: origin.reason } };
+      return { ok: true, data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: prep.verdict.reason } };
     }
-    const made = createWorktree(validatedCwd, id, join(dirname(cfg.server.db_path), "worktrees"));
-    if (!made.ok) {
-      if (!record("rejected", `worktree isolation failed: ${made.error}`, true)) return lostRace();
-      return { ok: false, error: `worktree isolation failed: ${made.error}`, code: "worktree_failed" };
+    if (prep.kind === "failed") {
+      if (!record("rejected", `worktree isolation failed: ${prep.error}`, true)) return lostRace();
+      return { ok: false, error: `worktree isolation failed: ${prep.error}`, code: "worktree_failed" };
     }
-    worktree = made.worktree;
+    worktree = prep.worktree;
+    freshWorktree = true;
     validatedCwd = canonicalize(worktree.runCwd);
   }
+  // A worktree made for this call that will never be run in is removed
+  // again, branch and all: it holds nothing but the base commit, and left
+  // behind it would only be clutter that looks like someone's work.
+  // The row then records the original location, as if no worktree was made.
+  const discardFresh = () => {
+    if (!freshWorktree || !worktree) return;
+    discardWorktree(worktree);
+    worktree = null;
+    validatedCwd = originCwd;
+  };
 
   const verdict = classifyForExecution(db, cfg, {
     taskId: id,
@@ -404,17 +448,19 @@ export async function dispatch(
   });
 
   if (verdict.kind === "rejected") {
+    discardFresh();
     if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
+    discardFresh();
     if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) return lostRace();
+  if (!record("pending", null, false)) { discardFresh(); return lostRace(); }
   const ran = await verdict.run(
     clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );

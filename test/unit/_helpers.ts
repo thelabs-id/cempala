@@ -9,7 +9,8 @@
 // Tests use bun:test, which is built into Bun — no extra deps.
 
 import { afterEach, beforeEach } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { isAlive } from "../../src/platform/spawn.ts";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { openDatabase, type DB } from "../../src/db/client.ts";
@@ -80,3 +81,47 @@ export function outsideHomeDir(prefix: string = "cempala-outside-"): string {
 export function canonicalizeHome(): string {
   return canonicalize(homedir());
 }
+
+/**
+ * Exited, or a zombie awaiting reaping — either way no longer running.
+ *
+ * Use this, not `isAlive(pid) === false`, after a process ends: an orphan
+ * is reaped by whatever is PID 1, and in a container whose PID 1 does not
+ * reap (`su` started as the entrypoint, say) it stays a zombie, which still
+ * answers kill(pid, 0).
+ */
+export async function exitedOrZombie(pid: number): Promise<boolean> {
+  if (!isAlive(pid)) return true;
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+      return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
+    } catch { return true; }
+  }
+  if (process.platform === "win32") return false;
+  const p = Bun.spawn({ cmd: ["ps", "-o", "state=", "-p", String(pid)], stdout: "pipe" });
+  const state = (await new Response(p.stdout).text()).trim();
+  // No row: reaped between the two probes — exited.
+  return state === "" ? true : state.startsWith("Z");
+}
+
+/**
+ * Whether this machine lets an unprivileged process create a symlink.
+ * Windows refuses unless Developer Mode is on or the process is elevated.
+ * A test that needs a real symlink skips on `!CAN_SYMLINK` — reported as a
+ * skip, with the reason printed once, rather than failing with EPERM or
+ * quietly returning early and counting as a pass.
+ */
+export const CAN_SYMLINK: boolean = (() => {
+  const d = mkdtempSync(join(tmpdir(), "cempala-symlink-probe-"));
+  try {
+    writeFileSync(join(d, "t"), "");
+    symlinkSync(join(d, "t"), join(d, "l"));
+    return true;
+  } catch (e) {
+    console.warn(`SKIP symlink tests: this machine cannot create symlinks (${(e as Error).message}). On Windows, turn on Developer Mode or run elevated to include them.`);
+    return false;
+  } finally {
+    try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+})();

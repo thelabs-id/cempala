@@ -101,6 +101,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   -- The repository it belongs to, so cleanup can still find the branch
   -- after the worktree itself is gone.
   worktree_repo TEXT,
+  -- Set when the worktree is removed (remove_worktree, or retention).
+  worktree_removed_at INTEGER,
   -- Immutable digest of a keyed request (see request-key.ts), compared on
   -- retry instead of columns other tools are allowed to rewrite.
   request_fingerprint TEXT,
@@ -183,6 +185,7 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "worktree_branch", ddl: "ALTER TABLE tasks ADD COLUMN worktree_branch TEXT" },
   { table: "tasks", column: "worktree_base", ddl: "ALTER TABLE tasks ADD COLUMN worktree_base TEXT" },
   { table: "tasks", column: "worktree_repo", ddl: "ALTER TABLE tasks ADD COLUMN worktree_repo TEXT" },
+  { table: "tasks", column: "worktree_removed_at", ddl: "ALTER TABLE tasks ADD COLUMN worktree_removed_at INTEGER" },
   { table: "tasks", column: "terminated_at", ddl: "ALTER TABLE tasks ADD COLUMN terminated_at INTEGER" },
   { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },

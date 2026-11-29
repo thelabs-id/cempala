@@ -74,6 +74,16 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
   return { ok: true, worktree: { path, branch, base: head.out, repo: root, runCwd: rel ? join(path, rel) : path } };
 }
 
+/**
+ * Remove a worktree cempala made moments ago and never ran anything in,
+ * branch included. Only for that case: it forces, so it must never be
+ * pointed at a worktree an agent has worked in.
+ */
+export function discardWorktree(wt: Worktree): void {
+  git(["-C", wt.repo, "worktree", "remove", "--force", wt.path]);
+  git(["-C", wt.repo, "branch", "-D", wt.branch]);
+}
+
 export type RemoveOutcome =
   | { ok: true; removed: true; branch_deleted: boolean; detail: string }
   | { ok: false; error: string; code: "dirty_worktree" | "unmerged_branch" | "git_failed" };

@@ -12,6 +12,7 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { join } from "node:path";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, readdirSync, chmodSync, symlinkSync, mkdirSync } from "node:fs";
+import { CAN_SYMLINK } from "./_helpers.ts";
 import { tmpdir } from "node:os";
 import {
   removePathBlock,
@@ -202,7 +203,7 @@ describe("removePathBlockFromFile — on disk, with recovery", () => {
     expect(readdirSync(dir).filter((f) => f.includes("cempala-bak"))).toEqual([]);
   });
 
-  test("writes THROUGH a symlink rather than replacing it", () => {
+  test.skipIf(!CAN_SYMLINK)("writes THROUGH a symlink rather than replacing it", () => {
     // An rc file is very often a symlink into a dotfiles repo. Renaming
     // onto it would replace the link with a regular file and quietly
     // detach it from the repo the user manages it in.
