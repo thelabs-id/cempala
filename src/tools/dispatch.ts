@@ -112,10 +112,23 @@ export type DispatchOutput =
   //     that is not a denylist ancestor.
   | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist"; deduplicated?: true };
 
+/**
+ * Internal-only options for a dispatch, never exposed on the MCP schema:
+ * continue_task uses them to resume an agent's own session. Everything a
+ * fresh dispatch is judged by applies to a continuation unchanged.
+ */
+export interface DispatchContinuation {
+  /** The agent's session to resume. */
+  resumeSessionId: string;
+  /** The task being continued, recorded as this one's parent. */
+  parentTaskId: string;
+}
+
 export async function dispatch(
   db: DB,
   cfg: AppConfig,
   input: DispatchInput,
+  continuation?: DispatchContinuation,
 ): Promise<Result<DispatchOutput | DispatchDuplicate>> {
   if (!input.target_agent || !input.prompt || !input.cwd) {
     return { ok: false, error: "target_agent, prompt, and cwd are required", code: "invalid_input" };
@@ -244,6 +257,7 @@ export async function dispatch(
     allow_network: allowNetwork,
     allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
     read_only: readOnly,
+    resume: continuation ? { session: continuation.resumeSessionId, parent: continuation.parentTaskId } : null,
   });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
@@ -302,10 +316,11 @@ export async function dispatch(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
-         completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint],
+         completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
+         continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null],
       );
       return true;
     } catch (err) {
@@ -339,6 +354,7 @@ export async function dispatch(
     allowNetwork,
     allowedTools: input.allowed_tools,
     readOnly,
+    resumeSessionId: continuation?.resumeSessionId,
     // Mark the child one hop deep, so the cempala it starts for itself
     // refuses further dispatches and only records further tasks.
     extraEnv: childDepthEnv(),
@@ -517,6 +533,8 @@ export interface ExecutableTaskParams {
   extraEnv?: Record<string, string>;
   /** Run without the ability to write (enforced or refused, never assumed). */
   readOnly?: boolean;
+  /** Resume the agent's own session (continue_task). */
+  resumeSessionId?: string;
 }
 
 /**
@@ -621,6 +639,7 @@ export function classifyForExecution(
     cfg, p.target_agent, p.prompt, p.validatedCwd, p.allowNetwork,
     Array.isArray(p.allowedTools) ? [...p.allowedTools] : p.allowedTools,
     p.readOnly === true,
+    p.resumeSessionId,
   );
 
   // Fail closed BEFORE launch when the command line cannot carry what it

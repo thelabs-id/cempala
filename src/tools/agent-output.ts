@@ -270,6 +270,35 @@ export function readCaptureTail(path: string | null | undefined, maxBytes: numbe
   }
 }
 
+/**
+ * The agent's own session id, from its captured output — what each CLI
+ * prints and resumes by (measured on each): Codex `thread_id` (its first
+ * event), Claude `session_id`, Antigravity `conversation_id`, OpenCode
+ * `sessionID`. The first match wins; null when there is none.
+ */
+export function extractAgentSessionId(agent: string, text: string): string | null {
+  const key = { codex: "thread_id", claude: "session_id", antigravity: "conversation_id", opencode: "sessionID" }[agent];
+  if (!key) return null;
+  const m = new RegExp(`"${key}"\\s*:\\s*"([A-Za-z0-9_.:-]{6,200})"`).exec(text);
+  return m ? m[1]! : null;
+}
+
+/** The FIRST `maxBytes` of a capture — where Codex prints its session id. */
+export function readCaptureHead(path: string | null | undefined, maxBytes = 256 * 1024): string {
+  if (!path) return "";
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString("utf-8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
 /** Cap result text for inline use, saying so — never a silent cut. */
 export function boundResultText(text: string): string {
   if (text.length <= RESULT_INLINE_LIMIT_CHARS) return text;
