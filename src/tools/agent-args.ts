@@ -75,9 +75,15 @@ export type ReadOnlyEnforcement = "sandboxed" | "tools_only";
  * running it anyway would be exactly the unbacked promise network_enforcement
  * exists to refuse.
  */
-export function readOnlyProblem(agent: AgentId, allowNetwork: boolean): string | null {
+export function readOnlyProblem(agent: AgentId, allowNetwork: boolean, cfg?: AppConfig): string | null {
   if (agent === "opencode") {
-    return "read-only runs are not available for opencode: its write-blocking policy has not been verified against a live run";
+    // Supported only where the allowlist policy was measured to hold:
+    // OpenCode 2.x run --standalone. On 1.x it was never measured, and an
+    // OpenCode that ignores the policy cannot be made read-only at all.
+    const rt = cfg ? openCodeRuntime(cfg.agents.opencode.exec_command[0] ?? "opencode") : null;
+    if (!rt || !rt.readOnlyVerified) {
+      return "read-only runs are not available for this opencode: its write-blocking policy has only been verified on OpenCode 2.x";
+    }
   }
   if (agent === "codex" && allowNetwork) {
     return "read-only runs for codex cannot also allow network: its read-only sandbox has no verified network switch";
@@ -515,7 +521,28 @@ export function resolveAntigravityArgv(
  * still make a network request; claiming an OS-enforced no-network sandbox
  * would be false.
  */
-function openCodeRuntimeConfig(allowNetwork: boolean): string {
+function openCodeRuntimeConfig(allowNetwork: boolean, readOnly = false): string {
+  if (readOnly) {
+    // An ALLOWLIST, not a list of denied writers: deny everything, then let
+    // back exactly what reading needs. Denying writing tools by name failed
+    // in practice — OpenCode has write, edit, patch, apply_patch, bash and
+    // more, and the model reaches for whichever is left. Measured on 2.4.2
+    // (--standalone): with this policy it read a file's contents and could
+    // not create one; the control run did.
+    return JSON.stringify({
+      permission: {
+        "*": "deny",
+        read: "allow",
+        glob: "allow",
+        grep: "allow",
+        list: "allow",
+        question: "deny",
+        external_directory: "deny",
+        webfetch: allowNetwork ? "allow" : "deny",
+        websearch: allowNetwork ? "allow" : "deny",
+      },
+    });
+  }
   return JSON.stringify({
     permission: {
       "*": "allow",
@@ -547,25 +574,52 @@ function openCodeRuntimeConfig(allowNetwork: boolean): string {
  */
 export type OpenCodePolicy = "applies" | "ignored";
 
-const openCodePolicyCache = new Map<string, OpenCodePolicy>();
-
-export function openCodePolicy(exe: string): OpenCodePolicy {
-  const cached = openCodePolicyCache.get(exe);
-  if (cached) return cached;
-  let policy: OpenCodePolicy = "ignored";
-  try {
-    const r = Bun.spawnSync({ cmd: [exe, "--version"], stdout: "pipe", stderr: "pipe", timeout: 15_000 });
-    policy = openCodePolicyForVersion(`${r.stdout.toString()} ${r.stderr.toString()}`);
-  } catch { /* not runnable: the cautious answer stands */ }
-  openCodePolicyCache.set(exe, policy);
-  return policy;
+/**
+ * How to run the installed OpenCode so the policy reaches it.
+ *
+ * OpenCode 2.x runs a background SERVICE, and `opencode run` connects to it
+ * by default — so the configuration, OPENCODE_CONFIG_CONTENT included, is
+ * whatever that long-running service loaded, and the variable cempala sets
+ * on the `run` client is never read. `--standalone` gives the run a private
+ * server, which does read it: measured on 2.4.2, a `"*": "deny"` policy then
+ * blocked every write, `webfetch: "deny"` blocked fetching, and a model set
+ * the same way took effect.
+ */
+export interface OpenCodeRuntime {
+  policy: OpenCodePolicy;
+  /** Pass --standalone (2.x) so a private server reads the policy. */
+  standalone: boolean;
+  /** Whether the read-only allowlist was measured to hold on this version. */
+  readOnlyVerified: boolean;
 }
 
-/** The policy verdict for a `--version` output. Exported for tests. */
-export function openCodePolicyForVersion(versionOutput: string): OpenCodePolicy {
+const openCodeRuntimeCache = new Map<string, OpenCodeRuntime>();
+
+export function openCodeRuntime(exe: string): OpenCodeRuntime {
+  const cached = openCodeRuntimeCache.get(exe);
+  if (cached) return cached;
+  let rt = openCodeRuntimeForVersion("");
+  try {
+    const r = Bun.spawnSync({ cmd: [exe, "--version"], stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+    rt = openCodeRuntimeForVersion(`${r.stdout.toString()} ${r.stderr.toString()}`);
+  } catch { /* not runnable: the cautious answer stands */ }
+  openCodeRuntimeCache.set(exe, rt);
+  return rt;
+}
+
+/** The runtime for a `--version` output. Exported for tests. */
+export function openCodeRuntimeForVersion(versionOutput: string): OpenCodeRuntime {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOutput);
-  if (!m) return "ignored";
-  return Number(m[1]) === 1 ? "applies" : "ignored";
+  const major = m ? Number(m[1]) : NaN;
+  if (major === 1) return { policy: "applies", standalone: false, readOnlyVerified: false };
+  if (major >= 2) return { policy: "applies", standalone: true, readOnlyVerified: true };
+  // Unreadable: no flag we cannot vouch for, and no claim we cannot back.
+  return { policy: "ignored", standalone: false, readOnlyVerified: false };
+}
+
+/** Back-compat shim: the policy verdict alone. */
+export function openCodePolicyForVersion(versionOutput: string): OpenCodePolicy {
+  return openCodeRuntimeForVersion(versionOutput).policy;
 }
 
 /** Resolve an OpenCode non-interactive run and its runtime permissions. */
@@ -573,9 +627,14 @@ export function resolveOpenCodeArgv(
   cfg: AppConfig,
   prompt: string,
   allowNetwork: boolean,
-  /** Whether this OpenCode honours the runtime policy; detected when omitted. */
-  policy: OpenCodePolicy = openCodePolicy(cfg.agents.opencode.exec_command[0] ?? "opencode"),
+  /** How this OpenCode must be run; detected when omitted. */
+  runtime: OpenCodeRuntime | OpenCodePolicy = openCodeRuntime(cfg.agents.opencode.exec_command[0] ?? "opencode"),
+  readOnly = false,
 ): ResolvedArgv {
+  const rt: OpenCodeRuntime = typeof runtime === "string"
+    ? { policy: runtime, standalone: false, readOnlyVerified: false }
+    : runtime;
+  const policy = rt.policy;
   const a: AgentConfig = cfg.agents.opencode;
   // An explicit empty --title makes OpenCode derive a local title from the
   // prompt instead of spending a second model request on session titling.
@@ -583,6 +642,8 @@ export function resolveOpenCodeArgv(
   // failures surface sooner.
   const argv = [...a.exec_command, "--format", "json", "--title", ""];
   if (a.model) argv.push("--model", a.model);
+  // 2.x: a private server, so the policy in OPENCODE_CONFIG_CONTENT is read.
+  if (rt.standalone) argv.push("--standalone");
   // No positional message: `opencode run` then reads the message from
   // stdin. Verified from OpenCode's own stored session, which held the
   // multi-line, %-bearing test prompt byte for byte.
@@ -592,12 +653,13 @@ export function resolveOpenCodeArgv(
     // The policy is still passed — an OpenCode that honours it gets it —
     // but only an OpenCode known to apply it earns the tools_only label.
     network_enforcement: allowNetwork ? "allowed" : policy === "applies" ? "tools_only" : "not_enforceable",
+    ...(readOnly ? { read_only_enforcement: "tools_only" as const } : {}),
     description: allowNetwork
       ? "opencode run format=json permissions=workspace,net=allowed"
       : policy === "applies"
         ? "opencode run format=json permissions=workspace,web-tools-denied"
         : "opencode run format=json net=requested-off-but-not-enforceable (this OpenCode ignores the runtime policy)",
-    env: { OPENCODE_CONFIG_CONTENT: openCodeRuntimeConfig(allowNetwork) },
+    env: { OPENCODE_CONFIG_CONTENT: openCodeRuntimeConfig(allowNetwork, readOnly) },
   };
 }
 
@@ -626,7 +688,7 @@ export function resolveAgentArgv(
   readOnly = false,
 ): ResolvedArgv {
   if (readOnly) {
-    const problem = readOnlyProblem(target_agent, allow_network);
+    const problem = readOnlyProblem(target_agent, allow_network, cfg);
     if (problem) throw new Error(problem);
   }
   if (target_agent === "codex") {
@@ -636,7 +698,7 @@ export function resolveAgentArgv(
     return resolveAntigravityArgv(cfg, prompt, cwd, allow_network, readOnly);
   }
   if (target_agent === "opencode") {
-    return resolveOpenCodeArgv(cfg, prompt, allow_network);
+    return resolveOpenCodeArgv(cfg, prompt, allow_network, undefined, readOnly);
   }
   return resolveClaudeArgv(cfg, prompt, allow_network, allowed_tools, readOnly);
 }

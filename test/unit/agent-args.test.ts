@@ -302,7 +302,7 @@ describe("resolveOpenCodeArgv (AC-13)", () => {
       ...CFG,
       agents: { ...CFG.agents, opencode: { ...CFG.agents.opencode, model: "opencode/big-pickle" } },
     };
-    expect(resolveOpenCodeArgv(cfg, "do thing", false).argv)
+    expect(resolveOpenCodeArgv(cfg, "do thing", false, "applies").argv)
       .toEqual(["opencode", "run", "--format", "json", "--title", "", "--model", "opencode/big-pickle"]);
   });
 
@@ -604,13 +604,36 @@ describe("OpenCode's network label follows what the installed version actually a
     expect(openCodePolicyForVersion("1.18.29")).toBe("applies");
   });
 
-  test("2.x ignores OPENCODE_CONFIG_CONTENT (measured on 2.4.2): not_enforceable, never tools_only", async () => {
-    const { openCodePolicyForVersion } = await import("../../src/tools/agent-args.ts");
-    expect(openCodePolicyForVersion("opencode v2.4.2")).toBe("ignored");
-    const r = resolveOpenCodeArgv(CFG, "do thing", false, "ignored");
-    expect(r.network_enforcement).toBe("not_enforceable");
+  test("2.x runs --standalone so its private server reads the policy (measured on 2.4.2): tools_only again", async () => {
+    const { openCodeRuntimeForVersion } = await import("../../src/tools/agent-args.ts");
+    const rt = openCodeRuntimeForVersion("opencode v2.4.2");
+    expect(rt).toEqual({ policy: "applies", standalone: true, readOnlyVerified: true });
+    const r = resolveOpenCodeArgv(CFG, "do thing", false, rt);
+    expect(r.argv).toContain("--standalone");
+    expect(r.network_enforcement).toBe("tools_only");
+  });
+
+  test("1.x applies the policy without --standalone, which 1.x does not have", async () => {
+    const { openCodeRuntimeForVersion } = await import("../../src/tools/agent-args.ts");
+    const r = resolveOpenCodeArgv(CFG, "do thing", false, openCodeRuntimeForVersion("1.18.29"));
+    expect(r.argv).not.toContain("--standalone");
+    expect(r.network_enforcement).toBe("tools_only");
+  });
+
+  test("an OpenCode that ignores the policy is never labelled tools_only", () => {
+    expect(resolveOpenCodeArgv(CFG, "do thing", false, "ignored").network_enforcement).toBe("not_enforceable");
     // With network allowed nothing is being restricted, so nothing is overstated.
     expect(resolveOpenCodeArgv(CFG, "do thing", true, "ignored").network_enforcement).toBe("allowed");
+  });
+
+  test("a read-only OpenCode run uses an allowlist: everything denied but reading", async () => {
+    const { openCodeRuntimeForVersion } = await import("../../src/tools/agent-args.ts");
+    const r = resolveOpenCodeArgv(CFG, "look", false, openCodeRuntimeForVersion("2.4.2"), true);
+    const p = JSON.parse(r.env!.OPENCODE_CONFIG_CONTENT!).permission;
+    expect(p["*"]).toBe("deny");
+    for (const t of ["read", "glob", "grep", "list"]) expect(p[t]).toBe("allow");
+    for (const t of ["write", "edit", "bash", "patch"]) expect(p[t]).toBeUndefined(); // denied by "*"
+    expect(r.read_only_enforcement).toBe("tools_only");
   });
 
   test("a version that cannot be read fails closed", async () => {

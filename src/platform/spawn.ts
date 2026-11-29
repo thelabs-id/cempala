@@ -143,9 +143,15 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
   // Windows npm shims) as well as every credential the target CLI normally
   // inherits. The PATH behavior is covered by spawn-detached.test.ts;
   // Windows shim behavior remains covered by the platform-gated suite.
-  const env: Record<string, string | undefined> | undefined = opts.env
-    ? { ...process.env, ...opts.env }
-    : undefined;
+  //
+  // PWD is set to the child's real working directory, always. Bun.spawn
+  // changes the directory but not the inherited PWD variable, which still
+  // names THIS process's directory — and some agents trust PWD over their
+  // actual cwd. Measured with OpenCode 2.4.2: it treated the cempala
+  // server's directory as the project, looked for the task's files there,
+  // and was refused the real cwd as an "external directory". A shell keeps
+  // PWD in step with cd; a launcher that changes directory must too.
+  const env: Record<string, string | undefined> = { ...process.env, ...(opts.env ?? {}), PWD: opts.cwd };
 
   // See shouldDetach() — on Windows this depends on what we're actually
   // launching, and the difference is measured, not assumed. It doubles as
