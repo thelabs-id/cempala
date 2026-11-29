@@ -32,8 +32,8 @@ export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput
   if (!input.task_id || !input.agent_id) {
     return { ok: false, error: "task_id and agent_id are required", code: "invalid_input" };
   }
-  const row = db.get<{ id: string; status: string; description: string; cwd: string; created_by: string | null }>(
-    `SELECT id, status, description, cwd, created_by FROM tasks WHERE id = ?`, [input.task_id],
+  const row = db.get<{ id: string; status: string; description: string; cwd: string; created_by: string | null; assigned_to: string | null }>(
+    `SELECT id, status, description, cwd, created_by, assigned_to FROM tasks WHERE id = ?`, [input.task_id],
   );
   if (!row) {
     return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
@@ -45,17 +45,36 @@ export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput
       code: "invalid_state",
     };
   }
+  // A task addressed to someone is theirs to claim. Claiming used to
+  // overwrite assigned_to with whoever asked, so any agent could take — and
+  // silently reassign — work meant for another. An unassigned task is
+  // open: whoever claims it becomes its assignee. (Agent ids are
+  // self-declared, so this stops accidents between cooperating agents, not
+  // an agent that lies about who it is.)
+  if (row.assigned_to !== null && row.assigned_to !== input.agent_id) {
+    return {
+      ok: false,
+      error: `task ${input.task_id} is assigned to '${row.assigned_to}'; only that agent can claim it`,
+      code: "not_assignee",
+    };
+  }
   const now = Date.now();
   // Pre-seed the agent so the FK is always valid.
   ensureAgent(db, input.agent_id);
+  // State AND assignee checked in the one write, so a reassignment or a
+  // competing claim between the read above and here cannot slip through.
   const r = db.run(
     `UPDATE tasks SET status = 'claimed', assigned_to = ?, claimed_at = ?
-      WHERE id = ? AND status = 'pending'`,
-    [input.agent_id, now, input.task_id],
+      WHERE id = ? AND status = 'pending' AND (assigned_to IS NULL OR assigned_to = ?)`,
+    [input.agent_id, now, input.task_id, input.agent_id],
   );
   if (r.changes === 0) {
-    // Lost a race with another claimer.
-    const fresh = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [input.task_id]);
+    // Lost a race: report the row as it now stands.
+    const fresh = db.get<{ status: string; assigned_to: string | null }>(
+      `SELECT status, assigned_to FROM tasks WHERE id = ?`, [input.task_id]);
+    if (fresh?.status === "pending" && fresh.assigned_to !== null && fresh.assigned_to !== input.agent_id) {
+      return { ok: false, error: `task ${input.task_id} is assigned to '${fresh.assigned_to}'; only that agent can claim it`, code: "not_assignee" };
+    }
     return {
       ok: false,
       error: `task ${input.task_id} is in status '${fresh?.status ?? "unknown"}' and cannot be claimed`,

@@ -16,6 +16,12 @@ export interface CompleteTaskInput {
   task_id: string;
   result: string;
   status: "completed" | "failed";
+  /**
+   * Who is completing it. When given, it must be the task's assignee
+   * (`not_assignee` otherwise). Optional so existing callers keep working;
+   * a caller that names itself gets the check.
+   */
+  agent_id?: string | null;
 }
 
 export interface CompleteTaskOutput {
@@ -43,9 +49,21 @@ export function completeTask(db: DB, input: CompleteTaskInput): Result<CompleteT
       code: "invalid_input",
     };
   }
-  const row = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [input.task_id]);
+  const row = db.get<{ status: string; assigned_to: string | null }>(
+    `SELECT status, assigned_to FROM tasks WHERE id = ?`, [input.task_id]);
   if (!row) {
     return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
+  }
+  // Only the assignee may record the verdict, when the caller says who it
+  // is. Without this any agent could close another's task with a result of
+  // its own. Self-declared ids: this prevents accidents, not lies.
+  const caller = typeof input.agent_id === "string" && input.agent_id ? input.agent_id : null;
+  if (caller !== null && row.assigned_to !== null && row.assigned_to !== caller) {
+    return {
+      ok: false,
+      error: `task ${input.task_id} is assigned to '${row.assigned_to}'; only that agent can complete it`,
+      code: "not_assignee",
+    };
   }
   // Only claimed/running tasks are completable. needs_approval, rejected, etc.
   // are terminal already; the call should fail rather than rewrite history.
@@ -64,10 +82,13 @@ export function completeTask(db: DB, input: CompleteTaskInput): Result<CompleteT
   // SQLite's single-writer-per-connection model; without it two
   // callers that both read "claimed" and then write "completed" would
   // clobber each other's result.
+  // The assignee check rides in the same write as the state check, so a
+  // reassignment between the read above and here cannot slip through.
   const r = db.run(
     `UPDATE tasks SET status = ?, result = ?, completed_at = ?
-       WHERE id = ? AND status IN ('claimed', 'running')`,
-    [input.status, input.result, now, input.task_id],
+       WHERE id = ? AND status IN ('claimed', 'running')
+         AND (? IS NULL OR assigned_to IS NULL OR assigned_to = ?)`,
+    [input.status, input.result, now, input.task_id, caller, caller],
   );
   if (r.changes === 0) {
     return {

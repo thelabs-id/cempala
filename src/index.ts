@@ -312,7 +312,7 @@ const TOOL_DEFS = [
     },
     required: ["description", "created_by", "cwd"],
   }),
-  tool("claim_task", "Claim a pending task; fails for non-pending states. Returns the full task description — the inbox only shows a clipped preview.", {
+  tool("claim_task", "Claim a pending task; fails for non-pending states. A task assigned to an agent can only be claimed by that agent (not_assignee); an unassigned one by anyone, who then becomes its assignee. Returns the full task description — the inbox only shows a clipped preview.", {
     type: "object",
     properties: {
       task_id: { type: "string" },
@@ -320,7 +320,7 @@ const TOOL_DEFS = [
     },
     required: ["task_id", "agent_id"],
   }),
-  tool("complete_task", "Mark a claimed/running task as completed or failed.", {
+  tool("complete_task", "Mark a claimed/running task as completed or failed. Pass agent_id to identify yourself: when given, it must be the task's assignee (not_assignee otherwise).", {
     type: "object",
     properties: {
       task_id: { type: "string" },

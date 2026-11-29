@@ -257,10 +257,13 @@ describe("#6 cancelled and terminated are reported separately and truthfully", (
 describe("#7 request fingerprints", () => {
   test("an exact retry after someone claimed the task is a duplicate, not a conflict", withEnv((env) => {
     const cfg = cfgWith(env.cfg, "fast.js");
-    const args = { description: "work", created_by: "claude", assigned_to: "someone", cwd, deliver: false, request_key: "k" };
+    // Unassigned, so the claim is allowed — and it rewrites assigned_to,
+    // which is exactly the mutable column the fingerprint must not depend on.
+    const args = { description: "work", created_by: "claude", assigned_to: null, cwd, deliver: false, request_key: "k" };
     const first = createTask(env.db, cfg, args);
     if (!first.ok) throw new Error(JSON.stringify(first));
     expect(claimTask(env.db, { task_id: first.data.task_id, agent_id: "someone-else" }).ok).toBe(true);
+    expect(env.db.get<{ a: string }>(`SELECT assigned_to AS a FROM tasks WHERE id = ?`, [first.data.task_id])?.a).toBe("someone-else");
     const retry = createTask(env.db, cfg, args);
     if (!retry.ok) throw new Error(JSON.stringify(retry));
     expect(retry.data.status).toBe("duplicate");
