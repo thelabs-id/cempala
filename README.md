@@ -278,8 +278,11 @@ A `dispatch` that reached the point of spawning — a `completed`, `failed` or `
 |---|---|---|
 | `codex` | `"sandboxed"` — OS sandbox blocks egress | `"allowed"` |
 | `claude` | `"tools_only"` — web tools removed, but `Bash` can still `curl` | `"allowed"` |
-| `opencode` | `"tools_only"` — web tools and external paths denied, but Bash can still make network requests | `"allowed"` |
+| `opencode` 1.x | `"tools_only"` — web tools and external paths denied, but Bash can still make network requests | `"allowed"` |
+| `opencode` 2.x | `"not_enforceable"` — **this version ignores the runtime policy Cempala passes it** (see below) | `"allowed"` |
 | `antigravity` | `"not_enforceable"` — **the request could not be applied** | `"allowed"` |
+
+**OpenCode 2.x ignores Cempala's runtime policy.** Cempala gives OpenCode its permission policy (web tools, external paths and subagents denied) through `OPENCODE_CONFIG_CONTENT`. OpenCode 1.x applies it. OpenCode 2.x doesn't read it at all. Measured on 2.4.2: a policy of `"*": "deny"` still let `opencode run` write a file, a model set the same way didn't take effect, and `OPENCODE_CONFIG` is ignored too. So on 2.x Cempala reports `"not_enforceable"` instead of `"tools_only"`, refuses read-only runs, and `cempala --doctor` warns. Cempala reads the version from `opencode --version` once per server, and an unreadable version gets the cautious answer.
 
 Antigravity gets a fourth label because `agy` exposes no argv-level network switch: it has no counterpart to Codex's `network_access` config key or Claude's `--tools` / `--disallowedTools`. Its network reach is governed by the `read_url` and `execute_url` permissions in *your own* agy settings, which Cempala neither reads nor writes. `--sandbox` is still applied — it confines the commands the agent *runs* (`sandbox-exec` on macOS, `nsjail` on Linux, AppContainer on Windows) — but that isn't a guarantee about the agent's own reach, so it doesn't earn the `"sandboxed"` label.
 

@@ -27,6 +27,7 @@ import {
   ANTIGRAVITY_MCP_CONFIG_PATH, DEFAULT_CONFIG_PATH, INSTALLED_BINARY_PATH, openCodeConfigCandidates,
 } from "./platform/paths.ts";
 import { isCommandScript, resolveExecutable, spawnDetached, terminateTree, TASK_ID_ENV } from "./platform/spawn.ts";
+import { openCodePolicyForVersion } from "./tools/agent-args.ts";
 import { canonicalize } from "./security/paths.ts";
 import { readServerCommand } from "./register-opencode.ts";
 
@@ -213,6 +214,15 @@ async function agents(cfg: AppConfig): Promise<Check[]> {
       level: v.code === 0 ? "ok" : "warn", area: `${id} CLI`,
       message: `${resolved}${shim}${version ? ` — ${version}` : v.code === 0 ? "" : ` — \`--version\` ${v.code === null ? "timed out" : `exited ${v.code}`}`}`,
     });
+    // Same judgement dispatch makes (tools/agent-args.ts), stated up front so
+    // nobody learns it only from a result label.
+    if (id === "opencode" && v.code === 0 && openCodePolicyForVersion(`${v.out} ${v.err}`) === "ignored") {
+      out.push({
+        level: "warn", area: "opencode policy",
+        message: "this OpenCode version ignores the runtime permission policy cempala passes it, so allow_network: false " +
+          "cannot remove its web tools (reported as not_enforceable) and read-only runs are refused",
+      });
+    }
   }
   return out;
 }
