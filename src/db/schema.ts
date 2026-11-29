@@ -93,6 +93,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   agent_session_id TEXT,
   -- The task this one continues (continue_task); NULL for a fresh one.
   parent_task_id TEXT,
+  -- Worktree isolation (dispatch isolation: "worktree"): where the task ran,
+  -- on which branch, from which commit. The row's cwd is the worktree path.
+  worktree_path TEXT,
+  worktree_branch TEXT,
+  worktree_base TEXT,
+  -- The repository it belongs to, so cleanup can still find the branch
+  -- after the worktree itself is gone.
+  worktree_repo TEXT,
   -- Immutable digest of a keyed request (see request-key.ts), compared on
   -- retry instead of columns other tools are allowed to rewrite.
   request_fingerprint TEXT,
@@ -171,6 +179,10 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "read_only_enforcement", ddl: "ALTER TABLE tasks ADD COLUMN read_only_enforcement TEXT" },
   { table: "tasks", column: "agent_session_id", ddl: "ALTER TABLE tasks ADD COLUMN agent_session_id TEXT" },
   { table: "tasks", column: "parent_task_id", ddl: "ALTER TABLE tasks ADD COLUMN parent_task_id TEXT" },
+  { table: "tasks", column: "worktree_path", ddl: "ALTER TABLE tasks ADD COLUMN worktree_path TEXT" },
+  { table: "tasks", column: "worktree_branch", ddl: "ALTER TABLE tasks ADD COLUMN worktree_branch TEXT" },
+  { table: "tasks", column: "worktree_base", ddl: "ALTER TABLE tasks ADD COLUMN worktree_base TEXT" },
+  { table: "tasks", column: "worktree_repo", ddl: "ALTER TABLE tasks ADD COLUMN worktree_repo TEXT" },
   { table: "tasks", column: "terminated_at", ddl: "ALTER TABLE tasks ADD COLUMN terminated_at INTEGER" },
   { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },

@@ -26,6 +26,7 @@ import { checkTask } from "./tools/check-task.ts";
 import { listTasks } from "./tools/list-tasks.ts";
 import { cancelTask } from "./tools/cancel-task.ts";
 import { continueTask } from "./tools/continue-task.ts";
+import { removeTaskWorktree } from "./tools/remove-worktree.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks, pruneOutputs } from "./reaper.ts";
@@ -345,6 +346,7 @@ const TOOL_DEFS = [
       created_by: { type: ["string", "null"] },
       request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
       read_only: { type: ["boolean", "null"], description: READ_ONLY_DESCRIPTION },
+      isolation: { type: ["string", "null"], enum: ["worktree", null], description: "\"worktree\": run the agent in a new git worktree on a new branch (cempala/<task>) made from the repository's HEAD, so its edits never touch your working tree. Needs a cwd inside a git repository; uncommitted changes are not carried over. The result's worktree gives the path and branch to review; remove_worktree cleans up." },
     },
     required: ["target_agent", "prompt", "cwd"],
   }),
@@ -393,6 +395,15 @@ const TOOL_DEFS = [
       allowed_tools: { type: ["array", "null"], items: { type: "string" }, description: "Narrows Claude's built-in tools by intersection." },
     },
     required: ["task_id", "prompt"],
+  }),
+  tool("remove_worktree", "Remove the git worktree a worktree-isolated task ran in. Refuses while the task is active, and refuses a worktree with uncommitted changes unless force. The task's branch is kept unless delete_branch, and even then only deleted if merged, unless force.", {
+    type: "object",
+    properties: {
+      task_id: { type: "string" },
+      delete_branch: { type: ["boolean", "null"], description: "Also delete the task's branch (git's safe delete: only if merged, unless force)." },
+      force: { type: ["boolean", "null"], description: "Discard uncommitted changes in the worktree, and allow deleting an unmerged branch." },
+    },
+    required: ["task_id"],
   }),
   tool("approve_path", "Persist a path outside the home directory into the approved_paths table. Denylisted paths cannot be approved.", {
     type: "object",
@@ -603,6 +614,8 @@ async function dispatchCall(name: string, args: Record<string, unknown>, db: DB,
       return cancelTask(db, args as unknown as Parameters<typeof cancelTask>[1]);
     case "continue_task":
       return continueTask(db, cfg, args as unknown as Parameters<typeof continueTask>[2]);
+    case "remove_worktree":
+      return removeTaskWorktree(db, args as unknown as Parameters<typeof removeTaskWorktree>[1]);
     case "approve_path":
       return approvePath(db, cfg, args as unknown as Parameters<typeof approvePath>[2]);
     default:
