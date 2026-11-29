@@ -192,6 +192,7 @@ make_asset() {
 #   claude_mode         ok | exists | other
 #   codex_mode          ok | exists | other
 #   opencode_mode       ok | exists | other
+#   opencode_global     1 = this OpenCode is 2.x (its mcp add offers --global)
 #
 # After the run:
 #   out                 merged stdout+stderr
@@ -244,6 +245,15 @@ CURL
     cat > "$work/stub/$cli" <<CLI
 #!/bin/sh
 name=$cli
+# `--help` is how the installer asks OpenCode whether it has --global (2.x)
+# — answered from a knob, and kept out of the argv log the cases assert on.
+case " \$* " in
+  *" --help "*)
+    if [ "\$name" = opencode ] && [ "\${CEMPALA_TEST_OPENCODE_GLOBAL:-0}" = 1 ]; then
+      echo "  --global   Write to the global config instead of the project config"
+    fi
+    exit 0 ;;
+esac
 log="\$CEMPALA_TEST_LOG/\$name"
 for a in "\$@"; do printf '[%s]' "\$a"; done >> "\$log"
 printf '\n' >> "\$log"
@@ -294,6 +304,7 @@ run_installer() {
       CEMPALA_TEST_CLAUDE_MODE="$claude_mode" \
       CEMPALA_TEST_CODEX_MODE="$codex_mode" \
       CEMPALA_TEST_OPENCODE_MODE="$opencode_mode" \
+      CEMPALA_TEST_OPENCODE_GLOBAL="$opencode_global" \
       "$current_shell" "$installer" 2>&1
   )
   rc=$?
@@ -321,6 +332,7 @@ begin_case() {
   claude_mode="ok"
   codex_mode="ok"
   opencode_mode="ok"
+  opencode_global=0
   cempala_mode="ok"
 }
 
@@ -351,6 +363,19 @@ run_all_cases() {
   assert_eq "opencode argv (same shape as codex)" \
     "$(cat "$work/log/opencode")" \
     "[mcp][add][cempala][--][${home_dir:-$work/home}/.cempala/bin/cempala]"
+  teardown
+
+  # 1-ii. OpenCode 2.x: `mcp add` defaults to a PROJECT config in the current
+  #       directory, so the installer must ask for --global — and only there.
+  begin_case "opencode 2.x is registered globally, not into the current directory"
+  opencode_global=1
+  setup_world
+  run_installer
+  assert_eq "exit 0" "$rc" "0"
+  assert_contains "opencode registered" "$out" "✓ opencode mcp add succeeded"
+  assert_eq "opencode argv carries --global" \
+    "$(cat "$work/log/opencode")" \
+    "[mcp][add][cempala][--global][--][${home_dir:-$work/home}/.cempala/bin/cempala]"
   teardown
 
   # 1a. OpenCode used to be the one agent the installer deliberately left

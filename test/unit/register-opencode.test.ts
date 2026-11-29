@@ -444,3 +444,45 @@ describe("unregisterFromOpenCode — on disk", () => {
     expect(unregisterFromOpenCode({ configPath: p })[0]!.kind).toBe("absent");
   });
 });
+
+describe("OpenCode 2.x layout (mcp.servers.<key>)", () => {
+  // `opencode mcp add --global` on 2.x writes servers one level down. An
+  // upgraded machine can hold one entry in each layout.
+  const V2 = `{
+  // my comment stays
+  "mcp": {
+    "inspo": { "type": "remote", "url": "https://x" },
+    "servers": {
+      "cempala": { "type": "local", "command": ["/abs/cempala"] }
+    }
+  }
+}
+`;
+
+  test("removes the 2.x entry, keeping every other byte", () => {
+    const r = removeServerEntry(V2, SERVER_KEY);
+    expect(r.kind).toBe("removed");
+    if (r.kind !== "removed") return;
+    expect(r.text).not.toContain("cempala");
+    expect(r.text).toContain("// my comment stays");
+    expect(r.text).toContain('"inspo"');
+    expect(r.text).toContain('"servers"');
+  });
+
+  test("removes BOTH when an upgrade left one in each layout", () => {
+    const both = V2.replace(`"inspo": { "type": "remote", "url": "https://x" },`,
+      `"cempala": { "type": "local", "command": ["/old/cempala"] },\n    "inspo": { "type": "remote", "url": "https://x" },`);
+    const r = removeServerEntry(both, SERVER_KEY);
+    expect(r.kind).toBe("removed");
+    if (r.kind === "removed") expect(r.text).not.toContain("cempala");
+  });
+
+  test("doctor reads the 2.x layout too", async () => {
+    const { readServerCommand } = await import("../../src/register-opencode.ts");
+    expect(readServerCommand(V2, SERVER_KEY)).toEqual(["/abs/cempala"]);
+  });
+
+  test("a servers object without cempala is absent, not an error", () => {
+    expect(removeServerEntry(`{"mcp":{"servers":{"other":{"command":["/o"]}}}}`, SERVER_KEY).kind).toBe("absent");
+  });
+});

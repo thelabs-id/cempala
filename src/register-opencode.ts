@@ -190,7 +190,15 @@ export function readServerCommand(text: string, key: string): string[] | null {
   if (text[rootStart] !== "{") throw new JsoncError("the top level is not an object");
   const mcp = objectMembers(text, rootStart).members.find((m) => m.key === "mcp");
   if (!mcp || text[mcp.valueStart] !== "{") return null;
-  const entry = objectMembers(text, mcp.valueStart).members.find((m) => m.key === key);
+  const mcpMembers = objectMembers(text, mcp.valueStart).members;
+  // 1.x layout first (mcp.<key>), then 2.x's (mcp.servers.<key>).
+  let entry = mcpMembers.find((m) => m.key === key);
+  if (!entry) {
+    const servers = mcpMembers.find((m) => m.key === "servers");
+    if (servers && text[servers.valueStart] === "{") {
+      entry = objectMembers(text, servers.valueStart).members.find((m) => m.key === key);
+    }
+  }
   if (!entry || text[entry.valueStart] !== "{") return null;
   const command = objectMembers(text, entry.valueStart).members.find((m) => m.key === "command");
   if (!command) return null;
@@ -212,7 +220,24 @@ export function readServerCommand(text: string, key: string): string[] | null {
  * uninstaller that starts removing keys it did not write has stopped being
  * an uninstaller.
  */
+/**
+ * Remove cempala's registration in EITHER layout OpenCode uses: 1.x keeps
+ * servers directly under `mcp` (`mcp.<key>`); 2.x's `mcp add --global`
+ * writes them under `mcp.servers` (`mcp.servers.<key>`). Both are removed
+ * when both are present (an upgrade can leave one of each), every other
+ * byte is copied through, and `absent` means neither was there.
+ */
 export function removeServerEntry(text: string, key: string): EditResult {
+  const legacy = removeServerEntryAt(text, key, null);
+  if (legacy.kind === "unparseable") return legacy;
+  const afterLegacy = legacy.kind === "removed" ? legacy.text : text;
+  const nested = removeServerEntryAt(afterLegacy, key, "servers");
+  if (nested.kind === "unparseable") return nested;
+  if (nested.kind === "removed") return nested;
+  return legacy.kind === "removed" ? legacy : { kind: "absent" };
+}
+
+function removeServerEntryAt(text: string, key: string, container: "servers" | null): EditResult {
   try {
     // A UTF-8 BOM is a legal way to start the file and is not whitespace,
     // so it has to be stepped over explicitly. Without this a config saved
@@ -256,7 +281,17 @@ export function removeServerEntry(text: string, key: string): EditResult {
       return { kind: "unparseable", reason: `"mcp" is not an object` };
     }
 
-    const inner = objectMembers(text, mcp.valueStart);
+    let inner = objectMembers(text, mcp.valueStart);
+    // 2.x layout: the servers live one level down, under `mcp.servers`.
+    if (container !== null) {
+      const holders = inner.members.filter((m) => m.key === container);
+      if (holders.length > 1) {
+        return { kind: "unparseable", reason: `"mcp" has more than one "${container}" key` };
+      }
+      const holder = holders[0];
+      if (!holder || text[holder.valueStart] !== "{") return { kind: "absent" };
+      inner = objectMembers(text, holder.valueStart);
+    }
     const matches = inner.members.filter((m) => m.key === key);
     if (matches.length > 1) {
       return { kind: "unparseable", reason: `"mcp" has more than one "${key}" key` };

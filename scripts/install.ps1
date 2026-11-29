@@ -282,7 +282,22 @@ try {
   #
   # Letting the CLI write the file is the point: OpenCode's config is JSONC,
   # and `opencode mcp add` keeps its comments and other servers intact.
-  Register-Agent -Name "opencode" -AddArgs @("mcp", "add", "cempala", "--", $dest) `
+  # OpenCode 2.x's `mcp add` writes a PROJECT config (an opencode.json in
+  # the current directory) unless given --global; 1.x has no such flag and
+  # always wrote the global config. Pass it only where OpenCode offers it.
+  $ocAdd = @("mcp", "add", "cempala")
+  if (Get-Command opencode -ErrorAction SilentlyContinue) {
+    # Continue, not Stop, around a native call that may write to stderr --
+    # the same reason Register-Agent relaxes it. A help probe must never be
+    # what aborts the install.
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $ocHelp = (& opencode mcp add --help 2>&1 | Out-String) } catch { $ocHelp = "" }
+    finally { $ErrorActionPreference = $prevEAP }
+    if ($ocHelp -match '--global') { $ocAdd += "--global" }
+  }
+  $ocAdd += @("--", $dest)
+  Register-Agent -Name "opencode" -AddArgs $ocAdd `
                                   -RemoveArgs @("mcp", "remove", "cempala")
 
   # Antigravity has no `mcp add` subcommand -- `agy --help` lists agent,
