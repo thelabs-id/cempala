@@ -48,6 +48,8 @@ export interface CreateTaskInput {
    * nothing new.
    */
   request_key?: string | null;
+  /** Deliver it as a read-only run (enforced, or refused before launch). */
+  read_only?: boolean | null;
 }
 
 /**
@@ -161,6 +163,9 @@ export function createTask(
   // boolean, the MCP wire format does not enforce it, and here a truthy
   // `"false"` would SPAWN an agent the caller asked not to spawn. Validate
   // before anything is recorded or run.
+  if (input.read_only !== undefined && input.read_only !== null && typeof input.read_only !== "boolean") {
+    return { ok: false, error: `read_only must be a boolean (got ${typeof input.read_only})`, code: "invalid_input" };
+  }
   if (input.deliver !== undefined && input.deliver !== null && typeof input.deliver !== "boolean") {
     return {
       ok: false,
@@ -191,7 +196,7 @@ export function createTask(
   // recognised as different work rather than answered with the old task.
   const fingerprint = requestFingerprint({
     via: "mailbox", description: input.description, assigned_to: input.assigned_to ?? null,
-    cwd: requestedPath(input.cwd), deliver: input.deliver !== false,
+    cwd: requestedPath(input.cwd), deliver: input.deliver !== false, read_only: input.read_only === true,
   });
   const answerDuplicate = (): Result<CreateTaskOutput> | null => {
     if (requestKey === null) return null;
@@ -263,6 +268,7 @@ export function createTask(
         // Mark the child as one delivery deep, so the cempala it starts
         // for itself will record further tasks instead of spawning.
         extraEnv: childDepthEnv(),
+        readOnly: input.read_only === true,
       });
   // Same verdict shape either way for the recording below; `executable`
   // is the typed handle that carries the runner, and it exists only when

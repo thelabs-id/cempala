@@ -248,6 +248,16 @@ Every call is logged to `audit_log` with timing, args, and a short result summar
 - **`--add-dir` is forbidden in `config.toml`** for every configured CLI. It's the documented escape hatch from the cwd-anchored scope, and any config that introduces it is rejected at load time. Cempala also rejects `--dangerously-skip-permissions` wherever present, plus OpenCode's `--auto`, so configuration cannot bypass its runtime permission policy.
 - **The prompt the agent runs is the prompt you sent.** Codex, Claude and OpenCode read it from stdin, never from the command line, so a Windows `.cmd` shim cannot cut it at a line break or expand a `%SECRET%` from your environment into it. Anything still on a command line that a shim would corrupt is refused before launch (`prompt_transport`).
 - **One hop, by either route.** An agent Cempala started cannot start another one: its `dispatch` is refused (`nested_dispatch`) and its tasks are recorded, not delivered.
+- **Read-only runs are enforced, or refused.** Pass `read_only: true` to `dispatch` or `create_task` for work that should only look. The result's `read_only_enforcement` says how writes are blocked, the same way `network_enforcement` reports network:
+
+  | Agent | How | `read_only_enforcement` |
+  |---|---|---|
+  | `codex` | `--sandbox read-only`; the OS sandbox refuses every write | `"sandboxed"` |
+  | `claude` | only the `Read` tool exists; `Write`, `Edit` and `Bash` are removed and denied | `"tools_only"` |
+  | `antigravity` | `--mode plan` | `"tools_only"` |
+  | `opencode` | not verified, so refused before launch (`read_only_unsupported`) | — |
+
+  Each row was measured, not assumed: each agent was asked to create a file, restricted and unrestricted, and only the unrestricted runs wrote it. `codex` with `read_only` and `allow_network` together is refused too, because its read-only sandbox has no verified network switch.
 - **Cancel never kills a stranger.** A stored process ID can be reused by an unrelated program once the agent exits. `cancel_task` signals a process only with evidence it belongs to the task — the `CEMPALA_TASK_ID` marker every launched agent carries, an exact OS start-time match recorded at launch, or a live handle — and otherwise reports `terminated: false` instead of guessing. On macOS and Linux it stops the whole process group, not just the leader.
 
   Cempala's own baseline does pass `--add-dir <cwd>` for Antigravity, and that is the opposite of an escape hatch — see below.

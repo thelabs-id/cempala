@@ -270,6 +270,10 @@ const CALLER_ID_DESCRIPTION =
 const REQUEST_KEY_DESCRIPTION =
   "Optional idempotency key, unique per created_by (a UUID is ideal). Retrying with the same key returns the original task as status 'duplicate' and starts nothing — safe to retry after a client-side timeout.";
 
+/** Shared by the two tools that start work. */
+const READ_ONLY_DESCRIPTION =
+  "Run the agent without the ability to write. Enforced, never assumed: codex uses its read-only OS sandbox (read_only_enforcement: sandboxed); claude gets only the Read tool and antigravity runs in plan mode (tools_only). Refused before launch (read_only_unsupported) where it cannot be enforced: opencode, and codex with allow_network.";
+
 const TOOL_DEFS = [
   tool("send_message", "Write a row to the messages table. No side effects beyond storage.", {
     type: "object",
@@ -304,6 +308,7 @@ const TOOL_DEFS = [
       cwd: { type: "string" },
       deliver: { type: ["boolean", "null"], description: "Default true. Set false to record the task without running anyone, leaving it for a manual claim_task." },
       request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
+      read_only: { type: ["boolean", "null"], description: READ_ONLY_DESCRIPTION },
     },
     required: ["description", "created_by", "cwd"],
   }),
@@ -338,6 +343,7 @@ const TOOL_DEFS = [
       allow_network: { type: ["boolean", "null"], description: "Whether the spawned agent may reach the network. The result's network_enforcement says what was actually applied: OpenCode false is tools_only (web tools denied; Bash remains available); antigravity false is not_enforceable because agy has no argv-level network switch." },
       created_by: { type: ["string", "null"] },
       request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
+      read_only: { type: ["boolean", "null"], description: READ_ONLY_DESCRIPTION },
     },
     required: ["target_agent", "prompt", "cwd"],
   }),

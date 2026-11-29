@@ -85,6 +85,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   -- What network restriction the spawned run was under (FR-13), recorded
   -- at start so a later answer about this row can repeat it honestly.
   network_enforcement TEXT,
+  -- For a read-only run, how writes were blocked ('sandboxed' | 'tools_only');
+  -- NULL for an ordinary run that may write.
+  read_only_enforcement TEXT,
   -- Immutable digest of a keyed request (see request-key.ts), compared on
   -- retry instead of columns other tools are allowed to rewrite.
   request_fingerprint TEXT,
@@ -160,6 +163,7 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "cancelled_at", ddl: "ALTER TABLE tasks ADD COLUMN cancelled_at INTEGER" },
   { table: "tasks", column: "request_key", ddl: "ALTER TABLE tasks ADD COLUMN request_key TEXT" },
   { table: "tasks", column: "network_enforcement", ddl: "ALTER TABLE tasks ADD COLUMN network_enforcement TEXT" },
+  { table: "tasks", column: "read_only_enforcement", ddl: "ALTER TABLE tasks ADD COLUMN read_only_enforcement TEXT" },
   { table: "tasks", column: "terminated_at", ddl: "ALTER TABLE tasks ADD COLUMN terminated_at INTEGER" },
   { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },

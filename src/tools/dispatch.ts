@@ -34,7 +34,7 @@ import { evaluateTrustBoundary } from "../security/trust-boundary.ts";
 import { effectivePathDenylist, matchPromptDenylist, matchAbsolutePathDenylist } from "../security/denylist.ts";
 import { canonicalize } from "../security/paths.ts";
 import { ensureAbsolute, expandHome } from "../platform/paths.ts";
-import { resolveAgentArgv, type AgentId, type NetworkEnforcement } from "./agent-args.ts";
+import { resolveAgentArgv, readOnlyProblem, type AgentId, type NetworkEnforcement, type ReadOnlyEnforcement } from "./agent-args.ts";
 import { AGENT_IDS } from "../config.ts";
 import { parseAgentOutput, reconcileOutcome, readCaptureTail, OUTPUT_READ_LIMIT_BYTES, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./task-liveness.ts";
@@ -63,6 +63,12 @@ export interface DispatchInput {
    * used returns that task (`deduplicated: true`) and starts nothing.
    */
   request_key?: string | null;
+  /**
+   * Run without the ability to write. Enforced, or refused before launch
+   * (`read_only_unsupported`) for an agent that cannot enforce it; the
+   * result's `read_only_enforcement` says how writes were blocked.
+   */
+  read_only?: boolean | null;
 }
 
 /**
@@ -92,9 +98,9 @@ export type DispatchOutput =
   // rather than what its process did. Reporting 0 there would state an
   // observation nobody made — and the process may still exit non-zero
   // afterwards.
-  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement }
-  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement }
-  | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement }
+  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
+  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
+  | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
   // `reason` distinguishes the two needs_approval cases so the calling
   // agent can present a useful message and a useful next step:
   //   - "outside_home": the cwd is outside the home directory and not
@@ -168,6 +174,13 @@ export async function dispatch(
   const createdBy = input.created_by;
   if (createdBy) ensureAgent(db, createdBy);
 
+  // Same reasoning as allow_network below: a truthy "false" must not
+  // silently mean "may write".
+  if (input.read_only !== undefined && input.read_only !== null && typeof input.read_only !== "boolean") {
+    return { ok: false, error: `read_only must be a boolean (got ${typeof input.read_only})`, code: "invalid_input" };
+  }
+  const readOnly = input.read_only === true;
+
   // Validate `allow_network`'s type BEFORE inserting the task row.
   // The MCP wire format doesn't enforce the schema's `boolean` typing
   // — a caller can pass `"false"` (string) and a truthy value would
@@ -230,6 +243,7 @@ export async function dispatch(
     via: "dispatch", target_agent: input.target_agent, prompt: input.prompt, cwd: requestedPath(input.cwd),
     allow_network: allowNetwork,
     allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
+    read_only: readOnly,
   });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
@@ -324,6 +338,7 @@ export async function dispatch(
     validatedCwd,
     allowNetwork,
     allowedTools: input.allowed_tools,
+    readOnly,
     // Mark the child one hop deep, so the cempala it starts for itself
     // refuses further dispatches and only records further tasks.
     extraEnv: childDepthEnv(),
@@ -371,8 +386,8 @@ export function readSettledRow(
   taskId: string,
   network_enforcement: NetworkEnforcement,
 ): Result<DispatchOutput> {
-  const row = db.get<{ status: string; result: string | null; exit_code: number | null }>(
-    `SELECT status, result, exit_code FROM tasks WHERE id = ?`, [taskId],
+  const row = db.get<{ status: string; result: string | null; exit_code: number | null; read_only_enforcement: ReadOnlyEnforcement | null }>(
+    `SELECT status, result, exit_code, read_only_enforcement FROM tasks WHERE id = ?`, [taskId],
   );
   if (!row) {
     return { ok: false, error: `task ${taskId} disappeared while it was being settled`, code: "not_found" };
@@ -396,6 +411,7 @@ export function readSettledRow(
       exit_code: row.exit_code,
       task_id: taskId,
       network_enforcement,
+      ...(row.read_only_enforcement ? { read_only_enforcement: row.read_only_enforcement } : {}),
     },
   };
 }
@@ -474,6 +490,8 @@ export type ExecutableVerdict =
  * another.
  */
 interface ExecutionPlan {
+  /** Present only for a read-only run. */
+  read_only_enforcement?: ReadOnlyEnforcement;
   taskId: string;
   validatedCwd: string;
   argv: string[];
@@ -497,6 +515,8 @@ export interface ExecutableTaskParams {
   allowNetwork: boolean;
   allowedTools?: string[] | null;
   extraEnv?: Record<string, string>;
+  /** Run without the ability to write (enforced or refused, never assumed). */
+  readOnly?: boolean;
 }
 
 /**
@@ -588,9 +608,18 @@ export function classifyForExecution(
   // hole as an aliased prompt wearing different clothes. Resolving now
   // fixes the flags, the environment and the network label at the moment
   // the decision is made.
+  // A read-only run the agent cannot enforce is refused here, before
+  // launch, and recorded — never started on the hope it will not write.
+  if (p.readOnly) {
+    const problem = readOnlyProblem(p.target_agent, p.allowNetwork);
+    if (problem) {
+      return { kind: "rejected", error: `${problem}; rejected before launch`, code: "read_only_unsupported", record: `rejected before launch: ${problem}` };
+    }
+  }
   const resolved = resolveAgentArgv(
     cfg, p.target_agent, p.prompt, p.validatedCwd, p.allowNetwork,
     Array.isArray(p.allowedTools) ? [...p.allowedTools] : p.allowedTools,
+    p.readOnly === true,
   );
 
   // Fail closed BEFORE launch when the command line cannot carry what it
@@ -625,6 +654,7 @@ export function classifyForExecution(
     // (platform/spawn.ts, groupCarriesTask).
     env: { ...(p.extraEnv ?? {}), [TASK_ID_ENV]: p.taskId, ...(resolved.env ?? {}) },
     network_enforcement: resolved.network_enforcement,
+    read_only_enforcement: resolved.read_only_enforcement,
     outputDir: cfg.server.output_dir,
     maxWaitSeconds: cfg.dispatch.max_wait_seconds,
     defaultWaitSeconds: cfg.dispatch.default_wait_seconds,
@@ -761,6 +791,7 @@ async function runTaskRow(
   // when the work was judged. Reading live config again is what let a
   // judged capability execute a different command line.
   const resolved = { argv: p.argv, stdin: p.stdin, env: p.env, network_enforcement: p.network_enforcement };
+  const readOnlyEnforcement = p.read_only_enforcement ?? null;
 
   // Make sure the output dir exists, then make the output file path.
   const outDir = p.outputDir;
@@ -783,9 +814,9 @@ async function runTaskRow(
   // would run in the approved directory while the audit row named a
   // different one.
   const started = db.run(
-    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, network_enforcement = ?
+    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, network_enforcement = ?, read_only_enforcement = ?
       WHERE id = ? AND status = 'pending' AND cwd = ?`,
-    [startedAt, outFile, resolved.network_enforcement, id, validatedCwd],
+    [startedAt, outFile, resolved.network_enforcement, readOnlyEnforcement, id, validatedCwd],
   );
   if (started.changes === 0) {
     const claimed = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
@@ -949,6 +980,7 @@ async function runTaskRow(
       status: "running",
       task_id: id,
       network_enforcement: resolved.network_enforcement,
+      ...(readOnlyEnforcement ? { read_only_enforcement: readOnlyEnforcement } : {}),
     },
   };
 }

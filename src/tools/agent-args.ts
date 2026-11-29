@@ -54,6 +54,38 @@ export type AgentId = "codex" | "claude" | "antigravity" | "opencode";
 export type NetworkEnforcement = "sandboxed" | "tools_only" | "allowed" | "not_enforceable";
 
 /**
+ * How a read-only run is kept from writing — reported on every result of a
+ * run that asked for it, the same way network_enforcement is.
+ *
+ *   - `sandboxed`: an OS sandbox refuses writes (Codex `--sandbox read-only`).
+ *   - `tools_only`: the agent is given no tool that can write (Claude with
+ *     `--tools Read`; Antigravity in `--mode plan`). Enforced by the agent's
+ *     own tool and permission machinery, not the kernel.
+ *
+ * Measured, not assumed: on Windows 11 each agent was asked to create a
+ * file, once restricted and once not, and only the unrestricted runs did.
+ * OpenCode has no label because its read-only policy could not be verified
+ * live; a read-only request for it is refused before launch instead.
+ */
+export type ReadOnlyEnforcement = "sandboxed" | "tools_only";
+
+/**
+ * Why `agent` cannot run read-only with these options, or null when it can.
+ * A read-only request the agent cannot enforce is refused before launch —
+ * running it anyway would be exactly the unbacked promise network_enforcement
+ * exists to refuse.
+ */
+export function readOnlyProblem(agent: AgentId, allowNetwork: boolean): string | null {
+  if (agent === "opencode") {
+    return "read-only runs are not available for opencode: its write-blocking policy has not been verified against a live run";
+  }
+  if (agent === "codex" && allowNetwork) {
+    return "read-only runs for codex cannot also allow network: its read-only sandbox has no verified network switch";
+  }
+  return null;
+}
+
+/**
  * FR-14 baseline: the built-in tools that the spawned Claude session has
  * available. WebFetch and WebSearch are intentionally absent and are
  * toggled solely by `allow_network`.
@@ -61,6 +93,9 @@ export type NetworkEnforcement = "sandboxed" | "tools_only" | "allowed" | "not_e
 const CLAUDE_BASELINE_TOOLS = ["Read", "Write", "Edit", "Bash"] as const;
 
 const WEB_TOOLS = ["WebFetch", "WebSearch"] as const;
+
+/** The baseline tools that can write — absent from a read-only run. */
+const WRITE_TOOLS = ["Write", "Edit", "Bash"] as const;
 
 /**
  * FR-14 forbidden flag table. A config that introduces any of these
@@ -171,6 +206,8 @@ export interface ResolvedArgv {
   stdin?: string;
   /** What kind of network enforcement is actually in effect (FR-13). */
   network_enforcement: NetworkEnforcement;
+  /** Present only for a read-only run: how writes are blocked. */
+  read_only_enforcement?: ReadOnlyEnforcement;
   /** Human-readable summary, for logs and tests. */
   description: string;
 }
@@ -208,6 +245,7 @@ export function resolveCodexArgv(
   cfg: AppConfig,
   prompt: string,
   allow_network: boolean,
+  readOnly = false,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.codex;
   const argv: string[] = [...a.exec_command];
@@ -222,9 +260,13 @@ export function resolveCodexArgv(
   // config's `sandbox_args` is accepted for parsing compatibility
   // (and so users can add it without breaking on `cempala --init`)
   // but its content is not threaded into the dispatch argv.
-  argv.push("--sandbox", "workspace-write");
+  // Read-only swaps the sandbox mode itself: the OS sandbox then refuses
+  // every write, so nothing the agent shells out to can write either.
+  argv.push("--sandbox", readOnly ? "read-only" : "workspace-write");
   argv.push("--skip-git-repo-check");
-  if (allow_network) {
+  // workspace-write's network key; readOnlyProblem refuses read-only +
+  // network before we get here, so this never pairs with read-only.
+  if (allow_network && !readOnly) {
     argv.push("-c", "sandbox_workspace_write.network_access=true");
   }
   argv.push("--json");
@@ -235,7 +277,10 @@ export function resolveCodexArgv(
     argv,
     stdin: prompt,
     network_enforcement: allow_network ? "allowed" : "sandboxed",
-    description: `codex exec ${allow_network ? "workspace-write(net=on)" : "workspace-write(net=off)"}`,
+    ...(readOnly ? { read_only_enforcement: "sandboxed" as const } : {}),
+    description: readOnly
+      ? "codex exec read-only(net=off)"
+      : `codex exec ${allow_network ? "workspace-write(net=on)" : "workspace-write(net=off)"}`,
   };
 }
 
@@ -264,6 +309,7 @@ export function resolveClaudeArgv(
   prompt: string,
   allow_network: boolean,
   allowed_tools?: string[] | null,
+  readOnly = false,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.claude;
   // exec_command is e.g. ["claude", "-p"]; the prompt arrives on stdin.
@@ -271,7 +317,9 @@ export function resolveClaudeArgv(
 
   // 1. Start from the baseline. WebFetch/WebSearch are NEVER in the
   //    baseline — `allow_network` is the only thing that adds them.
-  const tools: string[] = [...CLAUDE_BASELINE_TOOLS];
+  //    Read-only narrows it to Read alone: no Write, no Edit, and no Bash,
+  //    which could write by shelling out.
+  const tools: string[] = readOnly ? ["Read"] : [...CLAUDE_BASELINE_TOOLS];
 
   // 2. Narrow via allowed_tools: intersection only, never addition. This
   //    cannot smuggle WebFetch/WebSearch in (they're not in `tools` to
@@ -299,8 +347,10 @@ export function resolveClaudeArgv(
   //    case, so this is redundant for our baseline; but if the user has
   //    overridden the baseline elsewhere, the second line keeps the
   //    guarantee.
-  if (!allow_network) {
-    argv.push("--disallowedTools", [...WEB_TOOLS].join(","));
+  //    Read-only denies the writing tools the same way.
+  const denied = [...(allow_network ? [] : WEB_TOOLS), ...(readOnly ? WRITE_TOOLS : [])];
+  if (denied.length > 0) {
+    argv.push("--disallowedTools", denied.join(","));
   }
 
   // 6. Web tools are MANDATORY when allow_network=true and cannot be
@@ -317,7 +367,8 @@ export function resolveClaudeArgv(
     argv,
     stdin: prompt,
     network_enforcement: allow_network ? "allowed" : "tools_only",
-    description: `claude -p ${allow_network ? "tools=baseline+web" : "tools=baseline,web-denied"}`,
+    ...(readOnly ? { read_only_enforcement: "tools_only" as const } : {}),
+    description: `claude -p ${readOnly ? "tools=Read" : "tools=baseline"}${allow_network ? "+web" : ",web-denied"}`,
   };
 }
 
@@ -357,6 +408,7 @@ export function resolveAntigravityArgv(
   prompt: string,
   cwd: string,
   allow_network: boolean,
+  readOnly = false,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.antigravity;
   // exec_command is e.g. ["agy", "-p"]; the prompt is the flag's value and
@@ -412,7 +464,9 @@ export function resolveAntigravityArgv(
   // codex's --sandbox and claude's --permission-mode, the config's
   // sandbox_args / permission_args keys are parsed (and validated
   // against the forbidden list) but not threaded into the argv.
-  argv.push("--mode", "accept-edits");
+  // `plan` for a read-only run: agy's own mode that plans without editing
+  // (measured: asked to create a file, it did not; accept-edits did).
+  argv.push("--mode", readOnly ? "plan" : "accept-edits");
   argv.push("--sandbox");
 
   // Raise agy's own print-mode timeout to the reaper's window.
@@ -439,6 +493,7 @@ export function resolveAntigravityArgv(
   return {
     argv,
     network_enforcement: allow_network ? "allowed" : "not_enforceable",
+    ...(readOnly ? { read_only_enforcement: "tools_only" as const } : {}),
     description: allow_network
       ? "agy -p sandbox(cmd) net=allowed"
       : "agy -p sandbox(cmd) net=requested-off-but-not-enforceable",
@@ -523,15 +578,21 @@ export function resolveAgentArgv(
   cwd: string,
   allow_network: boolean,
   allowed_tools?: string[] | null,
+  /** A read-only run. Callers must check readOnlyProblem first. */
+  readOnly = false,
 ): ResolvedArgv {
+  if (readOnly) {
+    const problem = readOnlyProblem(target_agent, allow_network);
+    if (problem) throw new Error(problem);
+  }
   if (target_agent === "codex") {
-    return resolveCodexArgv(cfg, prompt, allow_network);
+    return resolveCodexArgv(cfg, prompt, allow_network, readOnly);
   }
   if (target_agent === "antigravity") {
-    return resolveAntigravityArgv(cfg, prompt, cwd, allow_network);
+    return resolveAntigravityArgv(cfg, prompt, cwd, allow_network, readOnly);
   }
   if (target_agent === "opencode") {
     return resolveOpenCodeArgv(cfg, prompt, allow_network);
   }
-  return resolveClaudeArgv(cfg, prompt, allow_network, allowed_tools);
+  return resolveClaudeArgv(cfg, prompt, allow_network, allowed_tools, readOnly);
 }
