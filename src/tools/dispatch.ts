@@ -31,7 +31,7 @@ import { randomUUID } from "node:crypto";
 import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
 import { evaluateTrustBoundary } from "../security/trust-boundary.ts";
-import { effectivePathDenylist, matchPromptDenylist, matchAbsolutePathDenylist } from "../security/denylist.ts";
+import { effectivePathDenylist, findPromptDenylistHit, matchAbsolutePathDenylist, PROMPT_DENYLIST_GUIDANCE } from "../security/denylist.ts";
 import { canonicalize } from "../security/paths.ts";
 import { ensureAbsolute, expandHome } from "../platform/paths.ts";
 import { resolveAgentArgv, readOnlyProblem, type AgentId, type NetworkEnforcement, type ReadOnlyEnforcement } from "./agent-args.ts";
@@ -435,8 +435,8 @@ export function checkPromptPolicy(
   prompt: string,
   validatedCwd: string,
 ): string | null {
-  const pattern = matchPromptDenylist(prompt, cfg.dispatch.denylist.patterns);
-  if (pattern) return `denied by prompt denylist: ${pattern}`;
+  const hit = findPromptDenylistHit(prompt, cfg.dispatch.denylist.patterns);
+  if (hit) return `denied by prompt denylist: ${hit.pattern} (matched "${hit.excerpt}")`;
   const absEnvHit = matchAbsolutePathDenylist(prompt, validatedCwd);
   if (absEnvHit) return `denied by prompt denylist: absolute .env* outside cwd: ${absEnvHit}`;
   return null;
@@ -589,7 +589,8 @@ export function classifyForExecution(
   // everything this function judges can be spawned.
   const denied = checkPromptPolicy(cfg, p.prompt, p.validatedCwd);
   if (denied) {
-    return { kind: "rejected", error: `${denied}; rejected`, code: "denylist_prompt", record: denied };
+    // The record stays concise; the caller also gets what to do about it.
+    return { kind: "rejected", error: `${denied}; rejected. ${PROMPT_DENYLIST_GUIDANCE}`, code: "denylist_prompt", record: denied };
   }
 
   const path = evaluatePath(db, cfg, p.validatedCwd);

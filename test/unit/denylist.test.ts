@@ -241,3 +241,33 @@ describe("matchAbsolutePathDenylist (cwd-aware .env* check)", () => {
     expect(matchAbsolutePathDenylist(prompt, cwd)).not.toBeNull();
   });
 });
+
+describe("prompt denylist refusals are actionable", () => {
+  test("a hit names the rule AND the text that tripped it", async () => {
+    const { findPromptDenylistHit } = await import("../../src/security/denylist.ts");
+    const hit = findPromptDenylistHit("my notes mention rm -rf by name only", []);
+    expect(hit?.excerpt).toBe("rm -rf");
+    expect(hit?.pattern).toContain("rm");
+    expect(findPromptDenylistHit("please drop table users", ["drop table"])).toEqual({ pattern: "drop table", excerpt: "drop table" });
+    expect(findPromptDenylistHit("nothing risky here", [])).toBeNull();
+  });
+
+  test("dispatch tells the caller how to rephrase; the audit record stays concise", async () => {
+    const { withEnv } = await import("./_helpers.ts");
+    const { dispatch } = await import("../../src/tools/dispatch.ts");
+    const { homedir } = await import("node:os");
+    await withEnv(async (env) => {
+      const r = await dispatch(env.db, env.cfg, { target_agent: "codex", prompt: "Explain why rm -rf is dangerous", cwd: homedir() + "/x-denylist-guidance" });
+      expect(r.ok).toBe(false);
+      if (r.ok) return;
+      expect(r.code).toBe("denylist_prompt");
+      expect(r.error).toContain('matched "rm -rf"');
+      expect(r.error).toContain("rephrase");
+      expect(r.error).toContain("only mentions");
+      const row = env.db.get<{ status: string; result: string }>(`SELECT status, result FROM tasks`);
+      expect(row?.status).toBe("rejected");
+      expect(row?.result).toContain('matched "rm -rf"');
+      expect(row?.result).not.toContain("rephrase");
+    })();
+  });
+});

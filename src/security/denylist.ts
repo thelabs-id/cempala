@@ -184,15 +184,52 @@ export function matchPromptDenylist(
   prompt: string,
   configPatterns: string[],
 ): string | null {
+  return findPromptDenylistHit(prompt, configPatterns)?.pattern ?? null;
+}
+
+/** A prompt-denylist hit: the rule, and the text in the prompt that tripped it. */
+export interface PromptDenylistHit {
+  /** The rule — a baseline regex's source, or a config pattern. */
+  pattern: string;
+  /** The prompt text that matched, whitespace-collapsed and clipped. */
+  excerpt: string;
+}
+
+/**
+ * The first prompt-denylist hit, with the matched text. The excerpt is what
+ * makes a refusal actionable: a regex source like `\brm\s+-rf\b` tells
+ * the caller which rule fired, but not which words in a long prompt to
+ * change.
+ */
+export function findPromptDenylistHit(prompt: string, configPatterns: string[]): PromptDenylistHit | null {
+  const clip = (text: string) => {
+    const t = text.replace(/\s+/g, " ").trim();
+    return t.length > 60 ? `${t.slice(0, 57)}...` : t;
+  };
   for (const re of PROMPT_PATTERN_BASELINE) {
-    if (re.test(prompt)) return re.source;
+    const flags = re.flags.includes("g") ? re.flags : re.flags + "g";
+    const m = new RegExp(re.source, flags).exec(prompt);
+    if (m) return { pattern: re.source, excerpt: clip(m[0]) };
   }
   for (const pat of configPatterns) {
     if (typeof pat !== "string" || pat.length === 0) continue;
-    if (prompt.includes(pat)) return pat;
+    const at = prompt.indexOf(pat);
+    if (at !== -1) return { pattern: pat, excerpt: clip(prompt.slice(at, at + pat.length)) };
   }
   return null;
 }
+
+/**
+ * What a refused caller is told to do next. The denylist is a tripwire on
+ * the prompt's TEXT — it cannot tell an instruction from a sentence that
+ * only mentions the command, or a quoted example — and saying so is what
+ * turns "rejected" into something a calling agent can act on.
+ */
+export const PROMPT_DENYLIST_GUIDANCE =
+  "The prompt denylist is a tripwire on the prompt's text, not a sandbox: it refuses a prompt containing a listed pattern anywhere, " +
+  "including in quotes, backticks or a sentence that only mentions it. If the work is legitimate, rephrase without the literal text " +
+  "(describe it instead, e.g. \"the recursive force-delete command\"), or do that step yourself. " +
+  "The agent's real write boundary is its sandbox and the trust boundary, which still apply.";
 
 /**
  * Regex that pulls a POSIX absolute path out of a prompt. Used on

@@ -1,0 +1,6 @@
+# Shell scripts must keep LF endings in every checkout. A Windows clone with
+# core.autocrlf=true otherwise rewrites them to CRLF, and bash then fails on
+# the stray carriage returns ("$'\r': command not found") — in a container,
+# in WSL, or anywhere the checkout is used from a POSIX shell. Git already
+# stores them as LF; this keeps the working copy that way too.
+*.sh text eol=lf
