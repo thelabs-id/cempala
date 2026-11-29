@@ -43,6 +43,8 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
+import { createWorktree, type Worktree } from "./worktree.ts";
+import { dirname, join } from "node:path";
 
 export interface DispatchInput {
   target_agent: AgentId;
@@ -69,6 +71,12 @@ export interface DispatchInput {
    * result's `read_only_enforcement` says how writes were blocked.
    */
   read_only?: boolean | null;
+  /**
+   * "worktree": run the agent in a new git worktree, on a new branch made
+   * from the repository's HEAD, so its edits never touch the caller's
+   * working tree. Requires a cwd inside a git repository.
+   */
+  isolation?: "worktree" | null;
 }
 
 /**
@@ -91,6 +99,9 @@ export interface DispatchDuplicate {
   detail?: string;
 }
 
+/** Where a worktree-isolated run did its work. */
+export interface WorktreeInfo { path: string; branch: string; base: string }
+
 export type DispatchOutput =
   // `exit_code` is nullable on a COMPLETED task, not only a failed one: a
   // row settled by the agent's own `complete_task` carries a verdict and
@@ -98,9 +109,9 @@ export type DispatchOutput =
   // rather than what its process did. Reporting 0 there would state an
   // observation nobody made — and the process may still exit non-zero
   // afterwards.
-  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
-  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
-  | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement }
+  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
+  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
+  | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
   // `reason` distinguishes the two needs_approval cases so the calling
   // agent can present a useful message and a useful next step:
   //   - "outside_home": the cwd is outside the home directory and not
@@ -233,7 +244,13 @@ export async function dispatch(
   // deliberately NULL here; we set it ONLY when actually transitioning
   // to 'running' (FR-15 timing is derived from started_at, so a row
   // that never spawned must not look like a started execution).
-  const validatedCwd = canonicalize(input.cwd);
+  // `let`: with worktree isolation the run (and its row) moves into the
+  // worktree once the original location has been judged.
+  let validatedCwd = canonicalize(input.cwd);
+  if (input.isolation !== undefined && input.isolation !== null && input.isolation !== "worktree") {
+    return { ok: false, error: `isolation must be "worktree" when given (got ${JSON.stringify(input.isolation)})`, code: "invalid_input" };
+  }
+  let worktree: Worktree | null = null;
   // Judge FIRST, then record the row already carrying its verdict.
   //
   // The row is never visible in an unjudged state, because it does not
@@ -258,6 +275,7 @@ export async function dispatch(
     allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
     read_only: readOnly,
     resume: continuation ? { session: continuation.resumeSessionId, parent: continuation.parentTaskId } : null,
+    isolation: input.isolation ?? null,
   });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
@@ -316,11 +334,12 @@ export async function dispatch(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
          completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
-         continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null],
+         continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null,
+         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null],
       );
       return true;
     } catch (err) {
@@ -344,6 +363,30 @@ export async function dispatch(
       `under a cempala-started agent (limit ${MAX_DELIVERY_DEPTH}); use create_task to record the work instead`;
     if (!record("rejected", why, true)) return lostRace();
     return { ok: false, error: why, code: "nested_dispatch" };
+  }
+
+  // Worktree isolation. The ORIGINAL location is judged first: creating a
+  // worktree must never be a way around the trust boundary — a repository
+  // on a denylisted or unapproved path does not get a fresh copy under
+  // ~/.cempala to run in. Only then is the worktree made, and the run is
+  // judged and executed there like any other.
+  if (input.isolation === "worktree") {
+    const origin = classifyForRecord(db, cfg, validatedCwd);
+    if (origin.kind === "rejected") {
+      if (!record("rejected", origin.record, true)) return lostRace();
+      return { ok: false, error: origin.error, code: origin.code };
+    }
+    if (origin.kind === "needs_approval") {
+      if (!record("needs_approval", null, false)) return lostRace();
+      return { ok: true, data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: origin.reason } };
+    }
+    const made = createWorktree(validatedCwd, id, join(dirname(cfg.server.db_path), "worktrees"));
+    if (!made.ok) {
+      if (!record("rejected", `worktree isolation failed: ${made.error}`, true)) return lostRace();
+      return { ok: false, error: `worktree isolation failed: ${made.error}`, code: "worktree_failed" };
+    }
+    worktree = made.worktree;
+    validatedCwd = canonicalize(worktree.runCwd);
   }
 
   const verdict = classifyForExecution(db, cfg, {
@@ -372,9 +415,14 @@ export async function dispatch(
     };
   }
   if (!record("pending", null, false)) return lostRace();
-  return verdict.run(
+  const ran = await verdict.run(
     clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );
+  // Say where the work is: the caller reviews and merges this branch.
+  if (worktree && ran.ok && ran.data.status !== "needs_approval") {
+    return { ok: true, data: { ...ran.data, worktree: { path: worktree.path, branch: worktree.branch, base: worktree.base } } };
+  }
+  return ran;
 }
 
 

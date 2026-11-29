@@ -19,7 +19,7 @@ Cempala is a local [MCP](https://modelcontextprotocol.io) server that gets Claud
 <img alt="Runtime dependencies: 1" src="https://img.shields.io/badge/runtime%20deps-1-2ea043" />
 </p>
 
-[Install](#install) · [Uninstall](#uninstalling) · [How it works](#how-it-works) · [Tools](#the-11-mcp-tools) · [Trust &amp; safety](#trust--safety-model) · [Configuration](#configuration) · [Development](#development)
+[Install](#install) · [Uninstall](#uninstalling) · [How it works](#how-it-works) · [Tools](#the-12-mcp-tools) · [Trust &amp; safety](#trust--safety-model) · [Configuration](#configuration) · [Development](#development)
 
 <sub>Part of the <b>theLabs</b> product family, alongside Dalang and Kayon.</sub>
 
@@ -213,7 +213,7 @@ The uninstaller removes the registrations it can manage, the `PATH` entry and th
 
 `--dry-run` (`-DryRun` on Windows) prints the actions it would take and changes nothing. It doesn't invoke the agent CLIs at all, so it shows what would be attempted rather than predicting whether each step would succeed.
 
-## The 11 MCP tools
+## The 12 MCP tools
 
 | Tool | What it does | Spec |
 |---|---|---|
@@ -227,6 +227,7 @@ The uninstaller removes the registrations it can manage, the `PATH` entry and th
 | `list_tasks` | Find tasks without knowing their ids — filter by `status`, `assigned_to`, `created_by`, `since`; newest first, paged with `next_cursor`. The way back to a dispatch whose reply was lost to a client-side timeout. Read-only. | — |
 | `cancel_task` | Stop a task and its process tree. Two facts are reported separately: `cancelled` (the task is closed as cancelled) and `terminated` (the process tree is *known* to be gone — on macOS/Linux every member of its process group, not just the leader). It never signals a pid whose OS start time doesn't match the one recorded at launch, since a stored pid can be reused by an unrelated process. When termination can't be confirmed (e.g. a Windows shim that already exited, orphaning its agent), the request is recorded and the task reported `running` with `cancel_requested: true`; whatever settles it later — including the agent's own `complete_task` — records it as cancelled with any late output attached, while `terminated` stays false because nobody saw it stop. A finished task keeps its result. Cancelled tasks are stored as `failed` with `cancelled: true`, so a database shared with an older Cempala stays valid. | — |
 | `continue_task` | Send a follow-up turn to the **same agent session** a finished task ran in, so the agent keeps its context instead of being told everything again. Runs in the original task's agent and folder, and goes through `dispatch`, so the denylist, the trust boundary, the one-hop limit and the sandbox all apply again. It can never be looser than the original: `allow_network` and `read_only` default to the original's and can only narrow (`continuation_widens` otherwise). Resume was measured on every agent: each kept its context, and each was bound by the restrictions it was resumed with, not the ones its session started with. Codex resumes via `codex exec resume` with the sandbox set by `-c sandbox_mode`, Claude via `--resume`, Antigravity via `--conversation`, OpenCode via `--session`. | — |
+| `remove_worktree` | Clean up after a `dispatch` with `isolation: "worktree"`. That option runs the agent in a new git worktree, on a new branch `cempala/<task>` made from the repository's `HEAD`, under `~/.cempala/worktrees/`, so its edits never touch your working tree; the result's `worktree` names the path, branch and base commit to review and merge. The original folder is judged by the trust boundary *first*, so a repository on a denylisted or unapproved path gets no worktree. Uncommitted changes in your tree are not carried over. `remove_worktree` refuses while the task is active, refuses a worktree with uncommitted changes unless `force`, and keeps the branch unless `delete_branch`; even then it uses git's safe delete, which refuses an unmerged branch unless `force`. | — |
 | `approve_path` | Persist a path outside the home into `approved_paths`. Denylisted paths cannot be approved. | FR-7a |
 
 Every call is logged to `audit_log` with timing, args, and a short result summary. A reaper (FR-17) runs on every tool call and clears `running` tasks that are over 30 minutes old and no longer live, recording what actually happened rather than blanket-failing them. A dead process ID on its own is deliberately not treated as a failed task: on Windows the agent CLIs run behind a launcher shim, so the recorded PID can die while the agent works on and finishes.

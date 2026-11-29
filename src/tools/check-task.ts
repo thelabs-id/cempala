@@ -39,6 +39,9 @@ export interface CheckTaskOutput {
   cancelled: boolean;
   /** For a read-only run: how writes were blocked. Null for an ordinary run. */
   read_only_enforcement: string | null;
+  /** For a worktree-isolated task: where it ran, and the branch to review. */
+  worktree_path: string | null;
+  worktree_branch: string | null;
   /** True only when cancel_task CONFIRMED the process tree stopped — distinct from `cancelled`. */
   terminated: boolean;
   /** Set when a cancel was requested, confirmed or not. */
@@ -51,7 +54,7 @@ const LAUNCH_GRACE_MS = 30_000;
 /** One projection for every read, so a caller gets the same shape whichever branch answered. */
 const TASK_COLUMNS =
   "id AS task_id, description, created_by, assigned_to, cwd, status, result, exit_code, " +
-  "started_at, completed_at, pid, output_file, via, cancelled_at, cancel_requested_at, terminated_at, read_only_enforcement";
+  "started_at, completed_at, pid, output_file, via, cancelled_at, cancel_requested_at, terminated_at, read_only_enforcement, worktree_path, worktree_branch";
 
 /** The row as read: `cancelled_at` becomes the `cancelled` flag; `pid_is_agent` is internal. */
 type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated"> & {

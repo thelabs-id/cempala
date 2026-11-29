@@ -24,6 +24,7 @@ export const CEMPALA_CONFIG_DIR = CEMPALA_HOME_DIR;
 /** Subdirectory holding the raw stdout/stderr captures of dispatched tasks. */
 export const CEMPALA_OUTPUT_DIR = join(CEMPALA_HOME_DIR, "outputs");
 
+
 /** Default SQLite database path. Resolved against home, no `~` left. */
 export const DEFAULT_DB_PATH = join(CEMPALA_HOME_DIR, "cempala.db");
 
