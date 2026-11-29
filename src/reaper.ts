@@ -21,7 +21,7 @@ import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
-import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim } from "./tools/worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval } from "./tools/worktree.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
@@ -215,14 +215,15 @@ export function pruneWorktrees(
     if (touched >= WORKTREE_BATCH) break;
     if ((skippedWorktrees.get(w.path) ?? 0) > now) continue;
     if (!isInside(w.path, opts.worktreesDir)) {
-      // Not ours to delete; stop considering it.
-      db.run(`UPDATE tasks SET worktree_removed_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [now, w.path]);
+      // Not ours to delete: never touched, and not asked about again by
+      // this process. (Not marked removed — it is not.)
+      skippedWorktrees.set(w.path, Number.MAX_SAFE_INTEGER);
       continue;
     }
     // Claimed in the database first: a continuation that started on another
     // server since the query above makes the claim fail, and is left alone.
     const at = Date.now();
-    if (!claimWorktreeRemoval(db, w.path, at)) continue;
+    if (claimWorktreeRemoval(db, w.path, at, { idleBefore: cutoff }) !== "claimed") continue;
     touched++;
     const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false });
     if (!out.ok) {
@@ -232,6 +233,7 @@ export function pruneWorktrees(
       skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
       continue;
     }
+    finishWorktreeRemoval(db, w.path, Date.now());
     skippedWorktrees.delete(w.path);
     removed++;
   }

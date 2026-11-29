@@ -50,10 +50,17 @@ function git(args: string[]): Git {
  * in a real install), so it is inside the home trust boundary and a test
  * never writes into the real one.
  */
-export function createWorktree(cwd: string, taskId: string, baseDir: string): { ok: true; worktree: Worktree } | { ok: false; error: string } {
+/** The root of the git repository `cwd` is in, or why there is none. */
+export function repoRoot(cwd: string): { ok: true; root: string } | { ok: false; error: string } {
   const top = git(["-C", cwd, "rev-parse", "--show-toplevel"]);
   if (top.code !== 0) return { ok: false, error: `${cwd} is not inside a git repository (${top.err || "rev-parse failed"})` };
-  const root = top.out;
+  return { ok: true, root: top.out };
+}
+
+export function createWorktree(cwd: string, taskId: string, baseDir: string): { ok: true; worktree: Worktree } | { ok: false; error: string } {
+  const found = repoRoot(cwd);
+  if (!found.ok) return found;
+  const root = found.root;
   const head = git(["-C", root, "rev-parse", "--verify", "HEAD"]);
   if (head.code !== 0) return { ok: false, error: "the repository has no commits yet, so there is nothing to start a worktree from" };
 
@@ -108,31 +115,70 @@ function unreferencedHead(path: string): string | null {
 const ACTIVE = "'pending', 'claimed', 'running'";
 
 /**
- * Claim a worktree for removal, in the shared database, before touching it:
- * marks every task in it removed — only if none of them is active, in one
- * statement, so two servers sharing the database cannot interleave a
- * removal with a continuation starting there. A continuation inserts its
- * own (active) row first and then checks worktreeRemovalClaimed, so one of
- * the two always sees the other. False when the worktree is in use, or
- * every row was already marked.
+ * How long a removal claim holds. Removing a worktree takes seconds; a claim
+ * older than this belongs to a server that died mid-removal, and is taken
+ * over rather than leaving a live worktree marked as going away forever.
  */
-export function claimWorktreeRemoval(db: DB, path: string, at: number): boolean {
-  const r = db.run(
-    `UPDATE tasks SET worktree_removed_at = ?
-      WHERE worktree_path = ? AND worktree_removed_at IS NULL
-        AND NOT EXISTS (SELECT 1 FROM tasks a WHERE a.worktree_path = ? AND a.status IN (${ACTIVE}))`,
-    [at, path, path]);
-  return r.changes > 0;
+export const REMOVAL_CLAIM_STALE_MS = 10 * 60 * 1000;
+
+export type ClaimResult =
+  /** This caller holds the claim (token `at`) and may remove the worktree. */
+  | "claimed"
+  /** A task in the worktree is active — or, with idleBefore, finished too recently. */
+  | "busy"
+  /** Another removal holds a live claim. */
+  | "in_progress"
+  /** Every task in it is already marked removed: nothing left to claim. */
+  | "removed";
+
+/**
+ * The removal protocol, shared by remove_worktree and retention, for servers
+ * sharing one database. A removal is CLAIMED before git touches the
+ * worktree, and FINISHED (marked removed) only after git confirms it.
+ *
+ * The claim is one IMMEDIATE transaction — SQLite's single writer, so its
+ * checks and its write cannot interleave with another server's — and is
+ * taken only while no task in the worktree is active and no other live
+ * claim exists. A continuation inserts its own active row FIRST and only
+ * then checks worktreeRemovalClaimed: either the claim saw that row and
+ * backed off, or the continuation sees the claim and does not start.
+ *
+ * `at` is the claim's token: release and finish match on it, so a claim
+ * taken over after going stale cannot be undone by the server that lost it.
+ */
+export function claimWorktreeRemoval(db: DB, path: string, at: number, opts: { idleBefore?: number } = {}): ClaimResult {
+  return db.txImmediate((): ClaimResult => {
+    const has = (sql: string, params: (string | number)[]) => db.get(sql, params) != null; // bun:sqlite: null for no row
+    if (has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND status IN (${ACTIVE}) LIMIT 1`, [path])) return "busy";
+    if (has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND worktree_removing_at IS NOT NULL AND worktree_removing_at >= ? LIMIT 1`,
+      [path, at - REMOVAL_CLAIM_STALE_MS])) return "in_progress";
+    // Retention: idle long enough, judged inside the claim — a continuation
+    // that started and finished since the candidate was picked counts.
+    if (opts.idleBefore !== undefined
+      && has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND coalesce(completed_at, created_at) >= ? LIMIT 1`, [path, opts.idleBefore])) {
+      return "busy";
+    }
+    const r = db.run(`UPDATE tasks SET worktree_removing_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [at, path]);
+    return r.changes > 0 ? "claimed" : "removed";
+  });
 }
 
 /** Undo a claim whose removal did not happen (dirty, refused, git failed). */
 export function releaseWorktreeClaim(db: DB, path: string, at: number): void {
-  db.run(`UPDATE tasks SET worktree_removed_at = NULL WHERE worktree_path = ? AND worktree_removed_at = ?`, [path, at]);
+  db.run(`UPDATE tasks SET worktree_removing_at = NULL WHERE worktree_path = ? AND worktree_removing_at = ?`, [path, at]);
 }
 
-/** Whether any task in this worktree has it marked removed (or claimed for removal). */
-export function worktreeRemovalClaimed(db: DB, path: string): boolean {
-  return db.get(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND worktree_removed_at IS NOT NULL LIMIT 1`, [path]) != null; // bun:sqlite answers null, not undefined, for no row
+/** Record that the worktree is gone: every task in it, claim cleared. */
+export function finishWorktreeRemoval(db: DB, path: string, at: number): void {
+  db.run(`UPDATE tasks SET worktree_removed_at = ?, worktree_removing_at = NULL WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [at, path]);
+}
+
+/** Whether the worktree is removed, or a live removal claim is on it. */
+export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.now()): boolean {
+  return db.get(
+    `SELECT 1 AS x FROM tasks WHERE worktree_path = ?
+        AND (worktree_removed_at IS NOT NULL OR (worktree_removing_at IS NOT NULL AND worktree_removing_at >= ?)) LIMIT 1`,
+    [path, now - REMOVAL_CLAIM_STALE_MS]) != null; // bun:sqlite answers null, not undefined, for no row
 }
 
 /** Whether any task in this worktree is still active. */
@@ -147,12 +193,15 @@ export function worktreeActiveTask(db: DB, path: string): { id: string; status: 
  * only when asked — with git's safe delete, which refuses an unmerged
  * branch, unless `force`.
  */
-export function removeWorktree(path: string, branch: string, repo: string | null, opts: { deleteBranch: boolean; force: boolean }): RemoveOutcome {
+export function removeWorktree(
+  path: string, branch: string, repo: string | null,
+  opts: { deleteBranch: boolean; force: boolean; /** False: leave the directory alone, only the branch. */ touchDirectory?: boolean },
+): RemoveOutcome {
   // The repository was recorded when the worktree was made, because once the
   // worktree is gone it can no longer be asked — and "remove the worktree
   // now, delete the merged branch later" is the ordinary flow.
 
-  if (existsSync(path)) {
+  if (opts.touchDirectory !== false && existsSync(path)) {
     if (!opts.force) {
       const status = git(["-C", path, "status", "--porcelain"]);
       if (status.code === 0 && status.out.length > 0) {
@@ -163,6 +212,12 @@ export function removeWorktree(path: string, branch: string, repo: string | null
     }
     const rm = git(["-C", repo ?? path, "worktree", "remove", ...(opts.force ? ["--force"] : []), path]);
     if (rm.code !== 0) return { ok: false, error: `git worktree remove failed: ${rm.err || rm.out}`, code: "git_failed" };
+  }
+
+  else if (repo && opts.touchDirectory !== false) {
+    // Gone from disk without git being told (deleted by hand): forget the
+    // registration, or git keeps the branch "checked out" there.
+    git(["-C", repo, "worktree", "prune"]);
   }
 
   let branchDeleted = false;

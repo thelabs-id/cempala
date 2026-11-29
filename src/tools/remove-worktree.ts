@@ -5,7 +5,7 @@
 
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
-import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, worktreeActiveTask } from "./worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeActiveTask } from "./worktree.ts";
 
 export interface RemoveWorktreeInput {
   task_id: string;
@@ -48,25 +48,28 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
     const who = active.id === input.task_id ? `task ${input.task_id} is` : `task ${active.id}, in the same worktree, is`;
     return { ok: false as const, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
   };
-  const inUse = busy();
-  if (inUse) return inUse;
-  // Claimed in the database before git touches anything, so a continuation
-  // starting on another server cannot slip in between (claimWorktreeRemoval).
-  // Not claimed and not busy means it was already marked removed — only the
-  // branch can be left to delete.
+  // Claimed in the shared database before git touches anything, so a
+  // continuation starting on another server cannot slip in between — see
+  // claimWorktreeRemoval. The directory is touched ONLY under a claim; with
+  // everything already marked removed, only the branch is left to delete.
   const at = Date.now();
-  const claimed = claimWorktreeRemoval(db, row.worktree_path, at);
-  if (!claimed) {
-    const raced = busy();
-    if (raced) return raced;
+  const claim = claimWorktreeRemoval(db, row.worktree_path, at);
+  if (claim === "busy") return busy() ?? { ok: false, error: `a task in worktree ${row.worktree_path} is active; let it finish first`, code: "invalid_state" };
+  if (claim === "in_progress") {
+    return { ok: false, error: `worktree ${row.worktree_path} is already being removed; check again shortly`, code: "removal_in_progress" };
   }
   const r = removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
     deleteBranch: input.delete_branch === true,
     force: input.force === true,
+    // Without a claim the directory is never touched.
+    touchDirectory: claim === "claimed",
   });
-  // The worktree stays (refused, or git failed): release the claim. When only
-  // the branch was kept (unmerged_branch) the worktree is gone, and stays marked.
-  if (!r.ok && r.code !== "unmerged_branch" && claimed) releaseWorktreeClaim(db, row.worktree_path, at);
+  if (claim === "claimed") {
+    // Gone (or gone with its unmerged branch kept): record it. Still there
+    // (refused, or git failed): release the claim.
+    if (r.ok || r.code === "unmerged_branch") finishWorktreeRemoval(db, row.worktree_path, Date.now());
+    else releaseWorktreeClaim(db, row.worktree_path, at);
+  }
   if (!r.ok) return { ok: false, error: r.error, code: r.code };
   return {
     ok: true,

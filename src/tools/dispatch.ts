@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, discardWorktree, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
+import { createWorktree, discardWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -161,6 +161,25 @@ export type WorktreePrep =
 export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskId: string): WorktreePrep {
   const origin = classifyForRecord(db, cfg, originCwd);
   if (origin.kind !== "allowed") return { kind: "refused", verdict: origin };
+  // A worktree is a checkout of the WHOLE repository, not of the requested
+  // folder — so the repository root must pass the trust boundary too. A
+  // repository rooted at the home directory (a dotfiles repo) would
+  // otherwise copy tracked files from denylisted directories into a
+  // worktree that is not denylisted, and an approval of one subdirectory
+  // outside the home would copy its unapproved siblings.
+  const found = repoRoot(originCwd);
+  if (!found.ok) return { kind: "failed", error: found.error };
+  const rootVerdict = classifyForRecord(db, cfg, canonicalize(found.root));
+  if (rootVerdict.kind !== "allowed") {
+    const why = rootVerdict.kind === "rejected" ? rootVerdict.error
+      : rootVerdict.reason === "ancestor_of_denylist"
+        ? "it contains a denylisted directory"
+        : "it is outside the home directory and not approved (approve it with approve_path to use isolation)";
+    return {
+      kind: "failed",
+      error: `isolation checks out the whole repository, and its root ${found.root} is not allowed: ${why}`,
+    };
+  }
   const made = createWorktree(originCwd, taskId, worktreesDir(cfg));
   if (!made.ok) return { kind: "failed", error: made.error };
   // The run directory, resolved, must still be INSIDE the worktree. The
@@ -298,8 +317,18 @@ export async function dispatch(
   if (input.isolation === "worktree" && continuation) {
     return { ok: false, error: "a continuation runs where its parent ran; isolation cannot be set on it", code: "invalid_input" };
   }
-  // A continuation of an isolated task runs in the same worktree.
+  // A continuation of an isolated task runs in the same worktree — and
+  // only there. Its directory is re-resolved now, so a path inside the
+  // worktree replaced by a symlink since the first run cannot take the
+  // agent somewhere else.
   let worktree: Worktree | null = continuation?.worktree ?? null;
+  if (worktree && !isInside(validatedCwd, canonicalize(worktree.path))) {
+    return {
+      ok: false,
+      error: `${input.cwd} now resolves to ${validatedCwd}, outside worktree ${worktree.path}; a continuation runs only inside its worktree`,
+      code: "worktree_escape",
+    };
+  }
   // Judge FIRST, then record the row already carrying its verdict.
   //
   // The row is never visible in an unjudged state, because it does not
