@@ -252,9 +252,30 @@ export function resolveCodexArgv(
   prompt: string,
   allow_network: boolean,
   readOnly = false,
+  /** Resume this Codex session (continue_task) instead of starting one. */
+  resumeSessionId?: string,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.codex;
   const argv: string[] = [...a.exec_command];
+  if (resumeSessionId) {
+    // `codex exec resume` takes NO --sandbox flag, so the sandbox mode goes
+    // in as a config override instead. Measured: a session resumed with
+    // sandbox_mode="read-only" could not write, and the same session
+    // resumed with "workspace-write" could — so the override really
+    // governs the resumed run, rather than the session keeping whatever
+    // mode it started with.
+    argv.push("resume", resumeSessionId, "--skip-git-repo-check",
+      "-c", `sandbox_mode="${readOnly ? "read-only" : "workspace-write"}"`);
+    if (allow_network && !readOnly) argv.push("-c", "sandbox_workspace_write.network_access=true");
+    argv.push("--json", "-");
+    return {
+      argv,
+      stdin: prompt,
+      network_enforcement: allow_network ? "allowed" : "sandboxed",
+      ...(readOnly ? { read_only_enforcement: "sandboxed" as const } : {}),
+      description: `codex exec resume ${readOnly ? "read-only" : "workspace-write"}`,
+    };
+  }
   // FR-14 baseline — always applied, not overridable via config.
   // The config's `sandbox_args` key is parsed and validated at config
   // load time (so config-time additions are still subject to the
@@ -316,10 +337,17 @@ export function resolveClaudeArgv(
   allow_network: boolean,
   allowed_tools?: string[] | null,
   readOnly = false,
+  /** Resume this Claude session (continue_task) instead of starting one. */
+  resumeSessionId?: string,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.claude;
   // exec_command is e.g. ["claude", "-p"]; the prompt arrives on stdin.
   const argv: string[] = [...a.exec_command];
+  // The tool and permission flags below are re-applied on every resume:
+  // a resumed session gets exactly this run's restrictions, not the ones
+  // it was started with (measured: resumed with --tools Read, it could not
+  // write; resumed with the baseline, it could).
+  if (resumeSessionId) argv.push("--resume", resumeSessionId);
 
   // 1. Start from the baseline. WebFetch/WebSearch are NEVER in the
   //    baseline — `allow_network` is the only thing that adds them.
@@ -415,6 +443,8 @@ export function resolveAntigravityArgv(
   cwd: string,
   allow_network: boolean,
   readOnly = false,
+  /** Resume this Antigravity conversation (continue_task). */
+  resumeSessionId?: string,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.antigravity;
   // exec_command is e.g. ["agy", "-p"]; the prompt is the flag's value and
@@ -465,6 +495,7 @@ export function resolveAntigravityArgv(
     );
   }
   argv.push("--add-dir", cwd);
+  if (resumeSessionId) argv.push("--conversation", resumeSessionId);
 
   // FR-14 baseline — always applied, never sourced from config. As with
   // codex's --sandbox and claude's --permission-mode, the config's
@@ -630,6 +661,8 @@ export function resolveOpenCodeArgv(
   /** How this OpenCode must be run; detected when omitted. */
   runtime: OpenCodeRuntime | OpenCodePolicy = openCodeRuntime(cfg.agents.opencode.exec_command[0] ?? "opencode"),
   readOnly = false,
+  /** Resume this OpenCode session (continue_task). */
+  resumeSessionId?: string,
 ): ResolvedArgv {
   const rt: OpenCodeRuntime = typeof runtime === "string"
     ? { policy: runtime, standalone: false, readOnlyVerified: false }
@@ -644,6 +677,7 @@ export function resolveOpenCodeArgv(
   if (a.model) argv.push("--model", a.model);
   // 2.x: a private server, so the policy in OPENCODE_CONFIG_CONTENT is read.
   if (rt.standalone) argv.push("--standalone");
+  if (resumeSessionId) argv.push("--session", resumeSessionId);
   // No positional message: `opencode run` then reads the message from
   // stdin. Verified from OpenCode's own stored session, which held the
   // multi-line, %-bearing test prompt byte for byte.
@@ -686,19 +720,21 @@ export function resolveAgentArgv(
   allowed_tools?: string[] | null,
   /** A read-only run. Callers must check readOnlyProblem first. */
   readOnly = false,
+  /** Resume the agent's own session (continue_task) rather than start one. */
+  resumeSessionId?: string,
 ): ResolvedArgv {
   if (readOnly) {
     const problem = readOnlyProblem(target_agent, allow_network, cfg);
     if (problem) throw new Error(problem);
   }
   if (target_agent === "codex") {
-    return resolveCodexArgv(cfg, prompt, allow_network, readOnly);
+    return resolveCodexArgv(cfg, prompt, allow_network, readOnly, resumeSessionId);
   }
   if (target_agent === "antigravity") {
-    return resolveAntigravityArgv(cfg, prompt, cwd, allow_network, readOnly);
+    return resolveAntigravityArgv(cfg, prompt, cwd, allow_network, readOnly, resumeSessionId);
   }
   if (target_agent === "opencode") {
-    return resolveOpenCodeArgv(cfg, prompt, allow_network, undefined, readOnly);
+    return resolveOpenCodeArgv(cfg, prompt, allow_network, undefined, readOnly, resumeSessionId);
   }
-  return resolveClaudeArgv(cfg, prompt, allow_network, allowed_tools, readOnly);
+  return resolveClaudeArgv(cfg, prompt, allow_network, allowed_tools, readOnly, resumeSessionId);
 }

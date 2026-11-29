@@ -25,6 +25,7 @@ import { dispatch } from "./tools/dispatch.ts";
 import { checkTask } from "./tools/check-task.ts";
 import { listTasks } from "./tools/list-tasks.ts";
 import { cancelTask } from "./tools/cancel-task.ts";
+import { continueTask } from "./tools/continue-task.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks, pruneOutputs } from "./reaper.ts";
@@ -379,6 +380,20 @@ const TOOL_DEFS = [
     },
     required: ["task_id"],
   }),
+  tool("continue_task", "Send a follow-up turn to the SAME agent session a finished task ran in, so the agent keeps its context. Runs in the original task's agent and cwd and is judged like any dispatch (denylist, trust boundary, one-hop, sandbox). It can never be looser than the original: allow_network and read_only default to the original's and may only narrow. Returns a dispatch result plus parent_task_id.", {
+    type: "object",
+    properties: {
+      task_id: { type: "string", description: "The finished task to continue." },
+      prompt: { type: "string" },
+      created_by: { type: ["string", "null"] },
+      wait_seconds: { type: ["number", "null"], description: "Max wait time; capped at 600 (config.dispatch.max_wait_seconds)" },
+      request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
+      allow_network: { type: ["boolean", "null"], description: "Default: the original task's. Cannot be turned on if the original ran without network." },
+      read_only: { type: ["boolean", "null"], description: "Default: the original task's. Cannot be turned off if the original was read-only." },
+      allowed_tools: { type: ["array", "null"], items: { type: "string" }, description: "Narrows Claude's built-in tools by intersection." },
+    },
+    required: ["task_id", "prompt"],
+  }),
   tool("approve_path", "Persist a path outside the home directory into the approved_paths table. Denylisted paths cannot be approved.", {
     type: "object",
     properties: {
@@ -586,6 +601,8 @@ async function dispatchCall(name: string, args: Record<string, unknown>, db: DB,
       return listTasks(db, args as unknown as Parameters<typeof listTasks>[1]);
     case "cancel_task":
       return cancelTask(db, args as unknown as Parameters<typeof cancelTask>[1]);
+    case "continue_task":
+      return continueTask(db, cfg, args as unknown as Parameters<typeof continueTask>[2]);
     case "approve_path":
       return approvePath(db, cfg, args as unknown as Parameters<typeof approvePath>[2]);
     default:
