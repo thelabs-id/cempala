@@ -615,6 +615,8 @@ describe("OpenCode's network label follows what the installed version actually a
 
   test("1.x applies the policy without --standalone, which 1.x does not have", async () => {
     const { openCodeRuntimeForVersion } = await import("../../src/tools/agent-args.ts");
+    // Read-only measured on 1.18.29 too: the allowlist read and could not write.
+    expect(openCodeRuntimeForVersion("1.18.29").readOnlyVerified).toBe(true);
     const r = resolveOpenCodeArgv(CFG, "do thing", false, openCodeRuntimeForVersion("1.18.29"));
     expect(r.argv).not.toContain("--standalone");
     expect(r.network_enforcement).toBe("tools_only");
