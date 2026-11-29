@@ -530,11 +530,51 @@ function openCodeRuntimeConfig(allowNetwork: boolean): string {
   });
 }
 
+/**
+ * Whether the installed OpenCode actually applies the runtime policy above.
+ *
+ * Measured, not assumed. OpenCode 1.x reads OPENCODE_CONFIG_CONTENT and
+ * applies its `permission` block. OpenCode 2.x (verified on 2.4.2) ignores
+ * it entirely: a policy of `"*": "deny"` still let `opencode run` write a
+ * file, and a model set through the same variable did not take effect —
+ * nor did `OPENCODE_CONFIG`. So on 2.x the web tools are NOT removed, and
+ * claiming `tools_only` would report a restriction that does not exist.
+ *
+ * Fails closed: an OpenCode whose version cannot be read is treated as one
+ * that ignores the policy. Cached per executable for the life of the
+ * process — the version does not change under a running server, and a
+ * dispatch must not pay for a subprocess each time.
+ */
+export type OpenCodePolicy = "applies" | "ignored";
+
+const openCodePolicyCache = new Map<string, OpenCodePolicy>();
+
+export function openCodePolicy(exe: string): OpenCodePolicy {
+  const cached = openCodePolicyCache.get(exe);
+  if (cached) return cached;
+  let policy: OpenCodePolicy = "ignored";
+  try {
+    const r = Bun.spawnSync({ cmd: [exe, "--version"], stdout: "pipe", stderr: "pipe", timeout: 15_000 });
+    policy = openCodePolicyForVersion(`${r.stdout.toString()} ${r.stderr.toString()}`);
+  } catch { /* not runnable: the cautious answer stands */ }
+  openCodePolicyCache.set(exe, policy);
+  return policy;
+}
+
+/** The policy verdict for a `--version` output. Exported for tests. */
+export function openCodePolicyForVersion(versionOutput: string): OpenCodePolicy {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(versionOutput);
+  if (!m) return "ignored";
+  return Number(m[1]) === 1 ? "applies" : "ignored";
+}
+
 /** Resolve an OpenCode non-interactive run and its runtime permissions. */
 export function resolveOpenCodeArgv(
   cfg: AppConfig,
   prompt: string,
   allowNetwork: boolean,
+  /** Whether this OpenCode honours the runtime policy; detected when omitted. */
+  policy: OpenCodePolicy = openCodePolicy(cfg.agents.opencode.exec_command[0] ?? "opencode"),
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.opencode;
   // An explicit empty --title makes OpenCode derive a local title from the
@@ -549,10 +589,14 @@ export function resolveOpenCodeArgv(
   return {
     argv,
     stdin: prompt,
-    network_enforcement: allowNetwork ? "allowed" : "tools_only",
+    // The policy is still passed — an OpenCode that honours it gets it —
+    // but only an OpenCode known to apply it earns the tools_only label.
+    network_enforcement: allowNetwork ? "allowed" : policy === "applies" ? "tools_only" : "not_enforceable",
     description: allowNetwork
       ? "opencode run format=json permissions=workspace,net=allowed"
-      : "opencode run format=json permissions=workspace,web-tools-denied",
+      : policy === "applies"
+        ? "opencode run format=json permissions=workspace,web-tools-denied"
+        : "opencode run format=json net=requested-off-but-not-enforceable (this OpenCode ignores the runtime policy)",
     env: { OPENCODE_CONFIG_CONTENT: openCodeRuntimeConfig(allowNetwork) },
   };
 }

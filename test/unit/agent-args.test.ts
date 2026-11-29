@@ -285,7 +285,7 @@ describe("resolveAntigravityArgv (AC-13)", () => {
 
 describe("resolveOpenCodeArgv (AC-13)", () => {
   test("uses non-interactive JSON event output and exposes a runtime policy", () => {
-    const r = resolveOpenCodeArgv(CFG, "do thing", false);
+    const r = resolveOpenCodeArgv(CFG, "do thing", false, "applies");
     // No positional message: the prompt travels on stdin (ResolvedArgv.stdin).
     expect(r.argv).toEqual(["opencode", "run", "--format", "json", "--title", ""]);
     expect(r.stdin).toBe("do thing");
@@ -595,5 +595,27 @@ describe("FR-14 baseline is always applied, not overridable", () => {
     // Config-supplied args are NOT appended.
     expect(r.argv).not.toContain("--add-dir");
     expect(r.argv).not.toContain("/tmp/extra");
+  });
+});
+
+describe("OpenCode's network label follows what the installed version actually applies", () => {
+  test("1.x applies the runtime policy: tools_only", async () => {
+    const { openCodePolicyForVersion } = await import("../../src/tools/agent-args.ts");
+    expect(openCodePolicyForVersion("1.18.29")).toBe("applies");
+  });
+
+  test("2.x ignores OPENCODE_CONFIG_CONTENT (measured on 2.4.2): not_enforceable, never tools_only", async () => {
+    const { openCodePolicyForVersion } = await import("../../src/tools/agent-args.ts");
+    expect(openCodePolicyForVersion("opencode v2.4.2")).toBe("ignored");
+    const r = resolveOpenCodeArgv(CFG, "do thing", false, "ignored");
+    expect(r.network_enforcement).toBe("not_enforceable");
+    // With network allowed nothing is being restricted, so nothing is overstated.
+    expect(resolveOpenCodeArgv(CFG, "do thing", true, "ignored").network_enforcement).toBe("allowed");
+  });
+
+  test("a version that cannot be read fails closed", async () => {
+    const { openCodePolicyForVersion } = await import("../../src/tools/agent-args.ts");
+    expect(openCodePolicyForVersion("")).toBe("ignored");
+    expect(openCodePolicyForVersion("command not found")).toBe("ignored");
   });
 });
