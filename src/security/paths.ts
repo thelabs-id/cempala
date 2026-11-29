@@ -99,7 +99,10 @@ export function isInside(X: string, Y: string): boolean {
   const cx = canonicalize(X);
   const cy = canonicalize(Y);
   if (cx === cy) return true;
-  if (cy.endsWith("/") || cy.endsWith("\\")) {
+  // `sep`, not "either slash": on POSIX a trailing `\` is part of the
+  // directory's NAME, so treating it as a separator would make a root
+  // literally named `acme\` contain its sibling `acme\evil`.
+  if (cy.endsWith(sep)) {
     return cx.startsWith(cy);
   }
   return cx.startsWith(cy + sep);

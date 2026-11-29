@@ -8,9 +8,9 @@
 // after a server restart: liveness has to be restart-safe).
 
 import { spawn, type Subprocess } from "bun";
-import { realpathSync, existsSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { realpathSync, existsSync, openSync, closeSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, accessSync, constants as fsConstants } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, basename } from "node:path";
+import { join, dirname, basename, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 
 export interface SpawnOptions {
@@ -24,6 +24,14 @@ export interface SpawnOptions {
   stderrFile?: string;
   /** Environment overrides; the child inherits by default. */
   env?: Record<string, string>;
+  /**
+   * Text to feed the child on stdin — the prompt, for CLIs that read it
+   * there. Written to `<outputFile>.in` and handed over as a real file
+   * descriptor, for the same reason stdout is: the child reads it directly,
+   * so delivery does not depend on this process staying alive to pump a
+   * pipe. Absent means stdin is closed (`ignore`), as before.
+   */
+  stdin?: string;
 }
 
 export interface SpawnHandle {
@@ -51,6 +59,10 @@ export interface SpawnHandle {
    * the reaper and check_task have to fall back on).
    */
   exited: Promise<number>;
+  /** Whether this handle's process is still running (it vouches for the pid only then). */
+  running: () => boolean;
+  /** The exit code once the runtime has delivered one; null before that (or when ended by a signal). */
+  exitCode: () => number | null;
 }
 
 /**
@@ -71,6 +83,19 @@ export interface SpawnHandle {
  * running until it finishes on its own.
  */
 export function spawnDetached(opts: SpawnOptions): SpawnHandle {
+  // Refuse, never deliver a fragment. Callers are expected to have checked
+  // already (dispatch rejects before the row is started); this is the
+  // backstop that keeps the guarantee true for any future caller too.
+  //
+  // argv[0] is resolved ONCE, against the child's own cwd, and that one
+  // answer drives the transport check, the detach decision and the launch.
+  // Resolving it separately against different directories is how a relative
+  // `.\codex` could be judged "not a shim" and then launched as codex.cmd.
+  const exe = resolveExecutable(opts.argv[0], opts.cwd);
+  const argv = exe ? [exe, ...opts.argv.slice(1)] : opts.argv;
+  const transport = argvTransportProblem(argv, opts.cwd);
+  if (transport) throw new Error(transport);
+
   const outFile = opts.outputFile;
   const errFile = opts.stderrFile ?? `${outFile}.err`;
 
@@ -96,6 +121,18 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
   // process exits cleanly AND after a hard `taskkill /F`.
   const outFd = openSync(outFile, "w");
   const errFd = openSync(errFile, "w");
+  let inFd: number | null = null;
+  if (opts.stdin !== undefined) {
+    const inFile = `${outFile}.in`;
+    try {
+      writeFileSync(inFile, opts.stdin, "utf-8");
+      inFd = openSync(inFile, "r");
+    } catch (err) {
+      closeQuietly(outFd);
+      closeQuietly(errFd);
+      throw err;
+    }
+  }
 
   // Bun treats an explicit `env` object as the child process's complete
   // environment rather than a patch. Runtime overrides therefore must be
@@ -114,15 +151,15 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
   // launching, and the difference is measured, not assumed. It doubles as
   // "is the pid we're about to record the agent's own?", since the only case
   // we don't detach is the one where a shim sits in front of the agent.
-  const detached = shouldDetach(opts.argv[0]);
+  const detached = shouldDetach(argv[0], opts.cwd);
 
   let proc: Subprocess;
   try {
     proc = spawn({
-      cmd: opts.argv,
+      cmd: argv,
       cwd: opts.cwd,
       env,
-      stdio: ["ignore", outFd, errFd],
+      stdio: [inFd ?? "ignore", outFd, errFd],
       detached,
     });
   } finally {
@@ -132,6 +169,7 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
     // server. Closing in `finally` covers the spawn-throws path too.
     closeQuietly(outFd);
     closeQuietly(errFd);
+    if (inFd !== null) closeQuietly(inFd);
   }
 
   return {
@@ -140,6 +178,8 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
     outputFile: outFile,
     stderrFile: errFile,
     exited: proc.exited,
+    running: () => proc.exitCode === null && proc.signalCode === null,
+    exitCode: () => proc.exitCode,
   };
 }
 
@@ -183,11 +223,91 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
  * the spawn is about to fail anyway, and the alternative would silently opt
  * real executables out of detachment whenever `which` came up empty.
  */
-export function shouldDetach(argv0: string | undefined): boolean {
+export function shouldDetach(argv0: string | undefined, cwd?: string): boolean {
   if (process.platform !== "win32") return true;
-  if (!argv0) return true;
-  const resolved = Bun.which(argv0) ?? argv0;
-  return !/\.(cmd|bat)$/i.test(resolved);
+  return !isCommandScript(argv0, cwd);
+}
+
+/**
+ * The file the OS will actually launch for argv0, run from `cwd`, or null.
+ *
+ * A name with no directory part is looked up on PATH. One WITH a directory
+ * part (`./codex`, `bin\codex`) is relative to the CHILD's cwd, not this
+ * process's, so it is resolved there — trying PATHEXT on Windows, the way
+ * the OS does for an extensionless name.
+ */
+export function resolveExecutable(argv0: string | undefined, cwd?: string): string | null {
+  if (!argv0) return null;
+  if (!/[\\/]/.test(argv0)) return Bun.which(argv0);
+  const base = isAbsolute(argv0) ? argv0 : join(cwd ?? process.cwd(), argv0);
+  const exts = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean).map((e) => e.toLowerCase());
+  const hasExt = /\.[^\\/.]+$/.test(base);
+  const candidates = process.platform === "win32" && !hasExt ? exts.map((e) => base + e) : [base];
+  return candidates.find((c) => isExecutableFile(c, exts)) ?? null;
+}
+
+/**
+ * Whether `p` is something the OS would actually launch — the same standard
+ * `Bun.which` applies to PATH lookups, so an explicit path is not held to a
+ * looser one. A regular file, and: on Windows, an extension listed in
+ * PATHEXT (a README.md exists but is not a program); on POSIX, the execute
+ * permission.
+ */
+function isExecutableFile(p: string, winExts: string[]): boolean {
+  try {
+    if (!statSync(p).isFile()) return false;
+    if (process.platform === "win32") return winExts.some((e) => p.toLowerCase().endsWith(e));
+    accessSync(p, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether argv0, run from `cwd`, resolves to a Windows command script (`.cmd` / `.bat`). */
+export function isCommandScript(argv0: string | undefined, cwd?: string): boolean {
+  if (process.platform !== "win32" || !argv0) return false;
+  const resolved = resolveExecutable(argv0, cwd) ?? argv0;
+  return /\.(cmd|bat)$/i.test(resolved);
+}
+
+/**
+ * Why this argv cannot be delivered faithfully, or null when it can.
+ *
+ * A Windows command script receives its arguments through cmd.exe, which
+ * re-parses them — and two kinds of text do not survive that, whatever
+ * quoting Bun applies (measured on Windows 11 / Bun 1.3.14 against a shim):
+ *
+ *   - a line break ends the command line, so everything after the first
+ *     one is silently dropped. The run still starts, does the fragment it
+ *     was given, and reports success;
+ *   - `%NAME%` is expanded from the environment, so `%PATH%` arrives as the
+ *     whole PATH, and a variable holding a secret arrives as the secret.
+ *
+ * (`&`, `|`, `^`, `<`, `>` and `"` came through intact — Bun quotes them.)
+ *
+ * Prompts normally travel on stdin and never meet this. It exists for what
+ * is left on argv — Antigravity's prompt, a cwd, a configured model — when
+ * argv0 is a shim, so that the failure is a refusal that names its cause
+ * instead of a different request quietly reaching the agent. Every other
+ * platform, and a real .exe, passes argv through intact: null.
+ */
+export function argvTransportProblem(argv: readonly string[], cwd?: string): string | null {
+  if (!isCommandScript(argv[0], cwd)) return null;
+  for (const arg of argv.slice(1)) {
+    if (/[\r\n]/.test(arg)) {
+      return `cannot pass a multi-line argument to ${argv[0]}: it is a Windows command script, ` +
+        `and cmd.exe would silently drop everything after the first line break`;
+    }
+    // Any `%…%` span, spaces included: cmd.exe variable names may contain
+    // spaces, and over-refusing on this rare path (argv into a shim) is the
+    // safe direction.
+    if (/%[^%\r\n]+%/.test(arg)) {
+      return `cannot pass an argument containing %…% to ${argv[0]}: it is a Windows command script, ` +
+        `and cmd.exe would expand it as an environment variable`;
+    }
+  }
+  return null;
 }
 
 function closeQuietly(fd: number): void {
@@ -212,9 +332,511 @@ export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
+  } catch (err) {
+    // Only ESRCH means "no such process". EPERM means it exists under
+    // credentials we may not signal — alive, and must not be judged dead.
+    return (err as { code?: string }).code === "EPERM";
+  }
+}
+
+/** What `terminateTree` established. */
+export interface TerminateOutcome {
+  /** True only when the process tree is known to be gone. */
+  confirmed: boolean;
+  /** Why it is (or is not) confirmed, for the caller to pass on. */
+  detail: string;
+}
+
+/**
+ * The environment variable every cempala-launched agent carries: the id of the
+ * task it was started for. Descendants inherit it, which makes it the one
+ * piece of evidence that survives the leader — so an orphaned process group
+ * can be shown to be THIS task's rather than an unrelated group that happens
+ * to have been given the same id after ours disappeared.
+ */
+export const TASK_ID_ENV = "CEMPALA_TASK_ID";
+
+/**
+ * A process's OS start time. `exact` when the source reports the very value
+ * the kernel keeps (Windows' StartTime, Linux /proc ticks), so two readings of
+ * one process are identical and anything else is a different process; not
+ * exact when it is rounded (`ps lstart`, whole seconds), which on its own can
+ * never tell two processes born in the same second apart.
+ */
+export interface StartTime {
+  /** Unix ms, for display and logs. Rounded — never compared for identity. */
+  at: number;
+  /** The source's own lossless value, as text; equal tokens = same start. */
+  token: string;
+  exact: boolean;
+}
+
+/** How the caller knows the pid is the task's own process. */
+export type PidIdentity =
+  /**
+   * Recorded at launch: the OS start time, and the task id its environment
+   * carries (TASK_ID_ENV). Both are checked against the live process.
+   */
+  | { kind: "recorded"; startToken: string | null; taskId: string }
+  /**
+   * This server spawned it and still holds the handle. `running` says whether
+   * the handle's process is alive: once it has exited the handle no longer
+   * vouches for the pid, and only the marker can show that what remains
+   * (a POSIX group the leader left behind) is still ours.
+   */
+  | { kind: "just_spawned"; running: () => boolean; taskId?: string };
+
+/**
+ * Stop a task's process tree, and say whether that is known to have worked.
+ *
+ * Never signals a process it cannot show to be the task's own. A pid in the
+ * database can be reused by an unrelated process once the original exits,
+ * and "cancel this task" must never mean "kill whatever now holds that
+ * number". The evidence, strongest first:
+ *
+ *   - the task marker (TASK_ID_ENV) in the process's environment, where the
+ *     platform lets us read it — Linux /proc, macOS `ps -E`. Present means
+ *     ours; readable but absent means NOT ours, whatever else matches;
+ *   - an EXACT start-time match against the value recorded at launch
+ *     (Windows, Linux) — two readings of one process are identical;
+ *   - a live handle this server still holds.
+ *
+ * A rounded start time (macOS `ps`) is never enough by itself, and with no
+ * evidence at all the answer is "unconfirmed", not a signal. Every check is
+ * re-run immediately before every signal, escalation included.
+ *
+ * `confirmed` means the tree is KNOWN to be gone, never merely "the root
+ * exited": a root can exit while something it started keeps working.
+ *
+ *   - POSIX: the child was started with setsid(), so its pid is also its
+ *     process-group id; the GROUP is signalled (SIGTERM, a short wait, then
+ *     SIGKILL) and confirmed only when no member remains. A group that
+ *     outlived its leader needs a member carrying the task marker.
+ *   - Windows: `taskkill /T /F` on a live root, which walks the live tree.
+ *     Once the root has exited its descendants can no longer be enumerated,
+ *     so that is unconfirmed — for a shim and a native agent alike.
+ */
+export async function terminateTree(
+  pid: number | null,
+  pidIsAgent: boolean,
+  identity: PidIdentity,
+): Promise<TerminateOutcome> {
+  if (pid === null || !Number.isInteger(pid) || pid <= 0) {
+    return { confirmed: false, detail: "no process was recorded for this task" };
+  }
+  const taskId = identity.taskId;
+
+  /** Null when the LIVE root `pid` is this task's process; otherwise why not. */
+  const rootProblem = async (): Promise<string | null> => {
+    const marker = taskId ? await processCarriesTask(pid, taskId) : null;
+    if (marker === false) return `pid ${pid} does not carry this task's marker; it is another process; not signalled`;
+    if (identity.kind === "just_spawned") {
+      if (identity.running() || marker === true) return null;
+      return `pid ${pid} has exited, so the handle no longer identifies it; not signalled`;
+    }
+    if (identity.startToken === null) {
+      return marker === true ? null
+        : `no OS start time was recorded for pid ${pid} at launch and its environment cannot be read, so it cannot be told apart from a reused pid; not signalled`;
+    }
+    const now = await processStartTime(pid);
+    if (now === null) return `could not read the start time of pid ${pid} to verify it; not signalled`;
+    if (now.token !== identity.startToken) {
+      return `pid ${pid} now belongs to a process started at ${new Date(now.at).toISOString()}, not this task's; not signalled`;
+    }
+    if (!now.exact && marker !== true) {
+      return `pid ${pid}'s start time is only known to the second and its environment cannot be read, so it is not shown to be this task's; not signalled`;
+    }
+    return null;
+  };
+
+  if (process.platform === "win32") {
+    if (!isAlive(pid)) {
+      return {
+        confirmed: false,
+        detail: pidIsAgent
+          ? `pid ${pid} had already exited; anything it started can no longer be enumerated on Windows`
+          : "the launcher shim had already exited, so the agent behind it cannot be reached",
+      };
+    }
+    const problem = await rootProblem();
+    if (problem) return { confirmed: false, detail: problem };
+    const p = spawn({ cmd: ["taskkill", "/PID", String(pid), "/T", "/F"], stdout: "pipe", stderr: "pipe" });
+    const code = await p.exited;
+    if (code !== 0 || isAlive(pid)) {
+      const err = (await new Response(p.stderr).text()).trim();
+      return { confirmed: false, detail: `taskkill could not stop pid ${pid}${err ? `: ${err}` : ""}` };
+    }
+    return { confirmed: true, detail: `stopped pid ${pid} and the live tree beneath it` };
+  }
+
+  // A group "survives" only while it has a member that is still RUNNING.
+  // kill(-pgid, 0) also answers for zombies — exited processes an init that
+  // does not reap (common as PID 1 in containers) leaves behind — so on its
+  // own it would report a fully killed group as surviving.
+  const groupAlive = async (): Promise<boolean> => {
+    // Only ESRCH proves the group is gone. EPERM means it exists but a
+    // member changed credentials — still running, and not ours to declare
+    // dead.
+    try { process.kill(-pid, 0); } catch (err) { if ((err as { code?: string }).code === "ESRCH") return false; return true; }
+    return groupHasRunningMember(pid);
+  };
+  /** The leader counts as alive only if it is running — a zombie has exited. */
+  const leaderLive = async (): Promise<boolean> => isAlive(pid) && !(await isZombie(pid));
+  if (!(await groupAlive()) && !(await leaderLive())) {
+    return { confirmed: true, detail: `process group ${pid} had already exited` };
+  }
+  /** Signal the group, but only while it is still shown to be ours. */
+  const signalGroup = async (sig: NodeJS.Signals): Promise<string | null> => {
+    if (await leaderLive()) {
+      const problem = await rootProblem();
+      if (problem) return problem;
+    } else if (!(taskId && await groupCarriesTask(pid, taskId))) {
+      return `the leader of process group ${pid} has exited and no remaining member can be shown to belong to this task; not signalled`;
+    }
+    try { process.kill(-pid, sig); } catch { /* group already gone */ }
+    return null;
+  };
+  const first = await signalGroup("SIGTERM");
+  if (first) return { confirmed: false, detail: first };
+  for (let waited = 0; waited < 3_000 && await groupAlive(); waited += 100) await Bun.sleep(100);
+  if (await groupAlive()) {
+    const second = await signalGroup("SIGKILL");
+    if (second) return { confirmed: false, detail: second };
+    for (let waited = 0; waited < 2_000 && await groupAlive(); waited += 100) await Bun.sleep(100);
+  }
+  return (await groupAlive())
+    ? { confirmed: false, detail: `process group ${pid} survived SIGKILL` }
+    : { confirmed: true, detail: `stopped process group ${pid} (every member, not only the leader)` };
+}
+
+/**
+ * Whether `pid`'s environment carries this task's marker: true / false, or
+ * null when this platform gives no way to read it (Windows). Linux reads
+ * /proc/<pid>/environ; macOS `ps -E`, which prints the environment the
+ * process was started with — exactly what the marker is.
+ */
+async function processCarriesTask(pid: number, taskId: string): Promise<boolean | null> {
+  const marker = `${TASK_ID_ENV}=${taskId}`;
+  if (process.platform === "linux") return linuxEnvironCarries(pid, marker);
+  if (process.platform === "darwin") {
+    const env = await macEnvironments(String(pid));
+    if (env === null) return null;
+    const mine = env.get(pid);
+    return mine === undefined ? null : mine.includes(marker);
+  }
+  return null;
+}
+
+/**
+ * Whether a Linux process's environment holds `marker`: true / false, or
+ * null when it cannot be read. A process whose main thread has exited (a
+ * zombie leader with live workers) refuses /proc/<pid>/environ, but each
+ * thread exposes the same environment under /proc/<pid>/task/<tid>/, so
+ * those are consulted before giving up.
+ */
+export function linuxEnvironCarries(
+  pid: number,
+  marker: string,
+  // Injectable for tests: the zombie-main-thread shapes cannot be produced
+  // on demand from Bun, but their /proc readings can be.
+  fs: { read: (path: string) => string; list: (path: string) => string[] } = {
+    read: (p) => readFileSync(p, "utf-8"),
+    list: (p) => readdirSync(p),
+  },
+): boolean | null {
+  /**
+   * One environ reading: true / false, or null when it says nothing. An
+   * EMPTY read is "nothing", not "no marker": since Linux 6.12 an exited
+   * main thread can return a successful zero-byte read, and taking that as
+   * a definite "absent" would skip the workers that still carry it.
+   */
+  const reading = (path: string): boolean | null => {
+    try {
+      const text = fs.read(path);
+      return text.length === 0 ? null : text.split("\0").includes(marker);
+    } catch {
+      return null;
+    }
+  };
+  const main = reading(`/proc/${pid}/environ`);
+  if (main !== null) return main;
+  // The main thread gave no answer: every thread shares the process's
+  // environment, so ask each one. Any marker wins; a definite absence only
+  // counts when no thread carries it; nothing readable stays inconclusive.
+  let tids: string[];
+  try { tids = fs.list(`/proc/${pid}/task`); } catch { return null; }
+  let sawAbsent = false;
+  for (const tid of tids) {
+    const r = reading(`/proc/${pid}/task/${tid}/environ`);
+    if (r === true) return true;
+    if (r === false) sawAbsent = true;
+  }
+  return sawAbsent ? false : null;
+}
+
+/**
+ * The environment part of macOS `ps -E` output, per pid.
+ *
+ * `ps -E` appends the environment to the command line in one column, so a
+ * marker typed into a process's ARGUMENTS would look like one in its
+ * environment. Asking a second time without -E gives the command line
+ * alone; the environment is what -E added after it. A row whose two
+ * readings do not line up (the process changed in between) is left out
+ * rather than guessed at.
+ */
+async function macEnvironments(pidArg: string | null): Promise<Map<number, string[]> | null> {
+  const sel = pidArg === null ? ["-A"] : ["-p", pidArg];
+  const [withEnv, plain] = await Promise.all([
+    psOutput(["ps", ...sel, "-E", "-ww", "-o", "pid=,command="]),
+    psOutput(["ps", ...sel, "-ww", "-o", "pid=,command="]),
+  ]);
+  if (withEnv === null || plain === null) return null;
+  const rows = (text: string) => {
+    const m = new Map<number, string>();
+    for (const line of text.split("\n")) {
+      const r = /^\s*(\d+) (.*)$/.exec(line);
+      if (r) m.set(Number(r[1]), r[2]!);
+    }
+    return m;
+  };
+  const bare = rows(plain);
+  const out = new Map<number, string[]>();
+  for (const [pid, full] of rows(withEnv)) {
+    const cmd = bare.get(pid);
+    if (cmd === undefined || !full.startsWith(cmd)) continue;
+    out.set(pid, full.slice(cmd.length).trim().split(/\s+/).filter(Boolean));
+  }
+  return out;
+}
+
+/**
+ * Whether process group `pgid` has a member that has not exited (zombies
+ * excluded). When membership cannot be read at all, assume it does — the
+ * conservative answer, which reports a tree as not yet confirmed gone.
+ */
+async function groupHasRunningMember(pgid: number): Promise<boolean> {
+  // Called only after the kernel said the group EXISTS. "Gone" is claimed
+  // only on positive evidence: members were seen, all of them zombies, on
+  // two consecutive scans (one scan can miss a process forked after the
+  // listing). Seeing no member at all contradicts the kernel — procfs can
+  // hide processes — and is inconclusive, so it counts as running.
+  for (let scan = 0; scan < 2; scan++) {
+    const seen = await groupMemberStates(pgid);
+    if (seen === null || seen.running > 0 || seen.zombies === 0) return true;
+  }
+  return false;
+}
+
+/** Count a group's running and zombie members; null when they cannot be read. */
+async function groupMemberStates(pgid: number): Promise<{ running: number; zombies: number } | null> {
+  let running = 0;
+  let zombies = 0;
+  if (process.platform === "linux") {
+    // With hidepid, other users' processes are invisible here while the
+    // kernel still counts them in the group: a scan that sees only zombies
+    // proves nothing, so membership is treated as unreadable.
+    if (procHidesPids()) return null;
+    let entries: string[];
+    try { entries = readdirSync("/proc"); } catch { return null; }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const fields = procStatFields(Number(name));
+        if (!fields || Number(fields[5 - 3]) !== pgid) continue;
+        if (linuxExited(fields)) zombies++; else running++;
+      } catch { /* exited meanwhile */ }
+    }
+    return { running, zombies };
+  }
+  const out = await psOutput(["ps", "-A", "-o", "pgid=,state="]);
+  if (out === null) return null;
+  for (const line of out.split("\n")) {
+    const r = /^\s*(\d+)\s+(\S+)/.exec(line);
+    if (!r || Number(r[1]) !== pgid) continue;
+    if (r[2]!.startsWith("Z")) zombies++; else running++;
+  }
+  return { running, zombies };
+}
+
+/** Process-group id of each pid (macOS), for matching members to a group. */
+async function macGroups(): Promise<Map<number, number> | null> {
+  const out = await psOutput(["ps", "-A", "-o", "pid=,pgid="]);
+  if (out === null) return null;
+  const m = new Map<number, number>();
+  for (const line of out.split("\n")) {
+    const r = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (r) m.set(Number(r[1]), Number(r[2]));
+  }
+  return m;
+}
+
+/**
+ * Whether `pid` is a zombie: exited, not yet reaped. It still answers
+ * `kill(pid, 0)`, so without this a dead leader looks alive and its group's
+ * surviving members are never examined.
+ */
+async function isZombie(pid: number): Promise<boolean> {
+  if (process.platform === "linux") {
+    const fields = procStatFields(pid);
+    return fields !== null && linuxExited(fields);
+  }
+  const out = await psOutput(["ps", "-o", "state=", "-p", String(pid)]);
+  return out !== null && out.trim().startsWith("Z");
+}
+
+/** /proc/<pid>/stat fields from field 3 (state) on, or null. */
+function procStatFields(pid: number): string[] | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether a Linux process has really exited: state Z AND a single thread.
+ * A main thread that called pthread_exit leaves the process shown as Z
+ * while its worker threads (field 20, num_threads) are still running.
+ */
+function linuxExited(fields: string[]): boolean {
+  return fields[0] === "Z" && Number(fields[20 - 3]) <= 1;
+}
+
+/** Whether /proc is mounted with hidepid, hiding other users' processes. */
+function procHidesPids(): boolean {
+  try {
+    for (const line of readFileSync("/proc/self/mountinfo", "utf-8").split("\n")) {
+      if (!/ \/proc /.test(line)) continue;
+      const m = /hidepid=([^,\s]+)/.exec(line);
+      // Every mode except 0/off hides something (1, 2, 4 = invisible,
+      // noaccess, ptraceable, and whatever a future kernel adds).
+      if (m && m[1] !== "0" && m[1] !== "off") return true;
+    }
+    return false;
+  } catch {
+    return true; // cannot tell: assume the cautious answer
+  }
+}
+
+/** Whether some member of process group `pgid` carries this task's marker. */
+async function groupCarriesTask(pgid: number, taskId: string): Promise<boolean> {
+  const marker = `${TASK_ID_ENV}=${taskId}`;
+  if (process.platform === "linux") {
+    let entries: string[];
+    try { entries = readdirSync("/proc"); } catch { return false; }
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, "utf-8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (Number(fields[5 - 3]) !== pgid) continue; // field 5 = pgrp
+        if (linuxEnvironCarries(Number(name), marker) === true) return true;
+      } catch { /* exited meanwhile, or not ours to read */ }
+    }
     return false;
   }
+  if (process.platform === "darwin") {
+    const [envs, groups] = await Promise.all([macEnvironments(null), macGroups()]);
+    if (envs === null || groups === null) return false;
+    for (const [member, env] of envs) {
+      if (groups.get(member) === pgid && env.includes(marker)) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/** Run a `ps` query; its stdout, or null when it failed. */
+async function psOutput(cmd: string[]): Promise<string | null> {
+  try {
+    const p = spawn({ cmd, stdout: "pipe", stderr: "ignore", env: { ...process.env, LC_ALL: "C" } });
+    const out = await new Response(p.stdout).text();
+    return (await p.exited) === 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When `pid` started, and whether that value is exact; null when it cannot
+ * be determined. Recorded right after launch (`tasks.pid_started_at`) as the
+ * process's identity, and re-read by terminateTree before it signals.
+ */
+export async function processStartTime(pid: number): Promise<StartTime | null> {
+  try {
+    if (process.platform === "win32") {
+      // Ticks (100ns units since 0001-01-01 UTC), printed as an integer:
+      // the full-precision value. A formatted timestamp parsed into a JS
+      // Date keeps only milliseconds, and two processes started within one
+      // millisecond would then compare equal.
+      const p = spawn({
+        cmd: ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+          `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`],
+        stdout: "pipe", stderr: "ignore",
+      });
+      const out = (await new Response(p.stdout).text()).trim();
+      if ((await p.exited) !== 0 || !/^\d+$/.test(out)) return null;
+      const UNIX_EPOCH_TICKS = 621_355_968_000_000_000n;
+      return { at: Number((BigInt(out) - UNIX_EPOCH_TICKS) / 10_000n), token: `win:${out}`, exact: true };
+    }
+    // Linux: read /proc directly. Minimal images (Debian slim, distroless,
+    // most CI containers) ship no `ps` at all, and without a start time a
+    // cancel must refuse to signal — so depending on procps would make
+    // cancellation silently unconfirmable exactly where agents often run.
+    if (process.platform === "linux") {
+      const fromProc = linuxStartTime(pid);
+      if (fromProc !== null) return fromProc;
+    }
+    // `lstart` is an absolute timestamp, in whole seconds, that both procps
+    // and BSD ps (macOS) support — unlike an elapsed time it reads the same
+    // on every call, but it is rounded, so it is never sufficient alone.
+    const out = await psOutput(["ps", "-o", "lstart=", "-p", String(pid)]);
+    const at = out === null ? null : parseLstart(out);
+    return at === null ? null : { at, token: `lstart:${out!.trim()}`, exact: false };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Process start time from /proc, in unix ms. Field 22 of /proc/<pid>/stat is
+ * the start time in clock ticks since boot, and /proc/stat's `btime` is the
+ * boot time in seconds. Ticks are USER_HZ, which the kernel fixes at 100 for
+ * the userspace ABI on every mainstream architecture. The comm field (2) may
+ * contain spaces and parentheses, so fields are counted after the LAST ')'.
+ */
+function linuxStartTime(pid: number): StartTime | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    const after = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const raw = after[22 - 3]; // fields 3.. follow the comm
+    const btime = /^btime\s+(\d+)$/m.exec(readFileSync("/proc/stat", "utf-8"))?.[1];
+    if (!raw || !/^\d+$/.test(raw) || !btime) return null;
+    // Identity = this boot + start ticks since boot. NOT btime: the kernel
+    // recomputes it when the wall clock is corrected, which would make a
+    // task launched before an NTP step look like a different process.
+    // btime only feeds the human-readable `at`.
+    let boot = "";
+    try { boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf-8").trim(); } catch { /* older kernels */ }
+    // Without a boot id, start ticks only identify a process within one
+    // boot — across a reboot a reused pid can have the same tick — so the
+    // token is then not exact, and the task marker is required as well.
+    return { at: Number(btime) * 1000 + Number(raw) * 10, token: `linux:${boot || "unknown-boot"}:${raw}`, exact: boot !== "" };
+  } catch {
+    return null;
+  }
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Parse ps `lstart` ("Sun Nov 29 19:22:15 2026", local time, C locale) to unix ms. Exported for tests. */
+export function parseLstart(s: string): number | null {
+  const m = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(\d{4})$/.exec(s.trim());
+  if (!m) return null;
+  const month = MONTHS.indexOf(m[1]!);
+  if (month < 0) return null;
+  return new Date(Number(m[6]), month, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])).getTime();
 }
 
 /**

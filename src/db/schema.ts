@@ -58,6 +58,36 @@ CREATE TABLE IF NOT EXISTS tasks (
   -- NULL, from rows written by earlier builds, is read as the conservative
   -- "not necessarily the agent".
   pid_is_agent  INTEGER,
+  -- Cancellation (cancel_task). A cancelled task is stored as failed with
+  -- cancelled_at set, rather than as a new status: adding one to the CHECK
+  -- above means rebuilding the table, which is unsafe while an older cempala
+  -- may have the same database open. cancel_requested_at records a request
+  -- whose termination could not yet be confirmed; see POST_MIGRATION_SQL.
+  cancel_requested_at INTEGER,
+  cancelled_at  INTEGER,
+  -- Set only when cancel_task CONFIRMED the process tree is gone. Separate
+  -- from cancelled_at on purpose: a row can be logically cancelled (the
+  -- trigger below) while its process was never shown to have stopped.
+  terminated_at INTEGER,
+  -- The OS start time of pid (unix ms), read right after launch. It is the
+  -- process's identity for cancel_task: a pid alone can be reused by an
+  -- unrelated process, and signalling that would be the worst bug here.
+  pid_started_at INTEGER,
+  -- The same start time as the OS's own lossless value (Windows 100ns
+  -- ticks; Linux boot time + clock ticks; macOS ps lstart). Identity is
+  -- compared on THIS, never on the rounded milliseconds above.
+  pid_start_token TEXT,
+  -- Caller-chosen idempotency key (dispatch / create_task request_key):
+  -- a retry carrying the same key returns this row instead of starting a
+  -- second run. Unique per creator; the index is in POST_MIGRATION_SQL,
+  -- since it has to run after this column exists.
+  request_key   TEXT,
+  -- What network restriction the spawned run was under (FR-13), recorded
+  -- at start so a later answer about this row can repeat it honestly.
+  network_enforcement TEXT,
+  -- Immutable digest of a keyed request (see request-key.ts), compared on
+  -- retry instead of columns other tools are allowed to rewrite.
+  request_fingerprint TEXT,
   output_file   TEXT,
   created_at    INTEGER NOT NULL,
   claimed_at    INTEGER,
@@ -126,4 +156,52 @@ INSERT OR IGNORE INTO agents(id, display_name, created_at) VALUES
  */
 export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
   { table: "tasks", column: "pid_is_agent", ddl: "ALTER TABLE tasks ADD COLUMN pid_is_agent INTEGER" },
+  { table: "tasks", column: "cancel_requested_at", ddl: "ALTER TABLE tasks ADD COLUMN cancel_requested_at INTEGER" },
+  { table: "tasks", column: "cancelled_at", ddl: "ALTER TABLE tasks ADD COLUMN cancelled_at INTEGER" },
+  { table: "tasks", column: "request_key", ddl: "ALTER TABLE tasks ADD COLUMN request_key TEXT" },
+  { table: "tasks", column: "network_enforcement", ddl: "ALTER TABLE tasks ADD COLUMN network_enforcement TEXT" },
+  { table: "tasks", column: "terminated_at", ddl: "ALTER TABLE tasks ADD COLUMN terminated_at INTEGER" },
+  { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
+  { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },
+  { table: "tasks", column: "request_fingerprint", ddl: "ALTER TABLE tasks ADD COLUMN request_fingerprint TEXT" },
 ];
+
+/**
+ * A cancel request wins over whatever settles the row after it.
+ *
+ * When cancel_task cannot confirm the process tree is gone (a Windows shim
+ * whose pid already died, say), it records cancel_requested_at and leaves the
+ * row running. Five code paths can later settle that row — check_task,
+ * dispatch's three, the reaper — plus the agent's own complete_task, and an
+ * OLDER cempala sharing this database knows nothing about cancellation at
+ * all. A trigger is the one place all of them pass through, so the rule
+ * cannot be skipped by any of them: a run that settles after a cancel was
+ * requested is recorded as cancelled, with its output attached rather than
+ * discarded. (A verdict already in the output when the cancel arrived stands
+ * — cancel_task reconciles first and only requests cancellation of a task
+ * that was still running.)
+ *
+ * Run AFTER the column migrations, since it names their columns. SQLite's
+ * recursive_triggers is off by default, so the inner UPDATE does not refire.
+ */
+export const POST_MIGRATION_SQL = `
+-- One row per (creator, request_key): the index IS the idempotency
+-- guarantee, so two servers racing the same retry cannot both insert.
+-- Partial, so the many rows without a key are not constrained at all.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_key
+  ON tasks(COALESCE(created_by, ''), request_key) WHERE request_key IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS tasks_cancel_request_wins
+AFTER UPDATE OF status ON tasks
+WHEN OLD.status = 'running'
+ AND NEW.status IN ('completed', 'failed')
+ AND NEW.cancel_requested_at IS NOT NULL
+ AND NEW.cancelled_at IS NULL
+BEGIN
+  UPDATE tasks
+     SET status = 'failed',
+         cancelled_at = COALESCE(NEW.completed_at, CAST(strftime('%s', 'now') AS INTEGER) * 1000),
+         result = 'cancelled — output that arrived after the cancel request: ' || COALESCE(NEW.result, '')
+   WHERE id = NEW.id;
+END;
+`;

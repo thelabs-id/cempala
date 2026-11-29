@@ -24,9 +24,12 @@ import { AGENT_IDS } from "../config.ts";
 import { canonicalize } from "../security/paths.ts";
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
-import { classifyForRecord, classifyForExecution } from "./dispatch.ts";
+import { classifyForRecord, classifyForExecution, requestedPath } from "./dispatch.ts";
 import type { RecordVerdict, ExecutableVerdict } from "./dispatch.ts";
 import type { AgentId, NetworkEnforcement } from "./agent-args.ts";
+import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
+import { resolveExecutable } from "../platform/spawn.ts";
+import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
 
 export interface CreateTaskInput {
   description: string;
@@ -39,6 +42,12 @@ export interface CreateTaskInput {
    * until someone claims it by hand.
    */
   deliver?: boolean | null;
+  /**
+   * Idempotency key, unique per created_by. A retry carrying a key already
+   * used returns that task (`status: "duplicate"`) and records or starts
+   * nothing new.
+   */
+  request_key?: string | null;
 }
 
 /**
@@ -99,7 +108,10 @@ export type CreateTaskOutput =
   | ({ status: "pending" | "running" | "failed" | "claimed" | "completed"; task_id: string; cwd: string } & TaskDelivery)
   // `reason` distinguishes "approve this path" from "narrow the cwd"
   // — see the matching comment on DispatchOutput.
-  | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist" };
+  | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist"; deduplicated?: true }
+  // A retry: the task originally recorded under its `request_key`, as it
+  // stands now. A distinct status, so it is never mistaken for a fresh task.
+  | { status: "duplicate"; task_status: string; task_id: string; cwd: string; deduplicated: true; result: string | null };
 
 export function createTask(
   db: DB,
@@ -162,9 +174,65 @@ export function createTask(
   // path that is recorded and the path any spawn runs in are one string.
   const validatedCwd = canonicalize(input.cwd);
 
+  // Idempotency — see request-key.ts. Answered before anything is judged,
+  // recorded or started, so a retry has no side effects.
+  const requestKey = input.request_key ?? null;
+  const keyProblem = requestKeyProblem(requestKey);
+  if (keyProblem) return { ok: false, error: keyProblem, code: "invalid_input" };
+  // The request as ASKED — fixed now, so a later claim rewriting assigned_to
+  // cannot turn an exact retry into a conflict, and a changed `deliver` is
+  // recognised as different work rather than answered with the old task.
+  const fingerprint = requestFingerprint({
+    via: "mailbox", description: input.description, assigned_to: input.assigned_to ?? null,
+    cwd: requestedPath(input.cwd), deliver: input.deliver !== false,
+  });
+  const answerDuplicate = (): Result<CreateTaskOutput> | null => {
+    if (requestKey === null) return null;
+    const existing = findByRequestKey(db, input.created_by, requestKey);
+    if (!existing) return null;
+    const mismatch = keyMismatch(existing, fingerprint);
+    if (mismatch) return { ok: false, error: mismatch, code: "request_key_conflict" };
+    // A rejection stays a rejection on retry (FR-9), as it does in dispatch.
+    if (existing.status === "rejected") {
+      return {
+        ok: false,
+        error: `request_key matches task ${existing.task_id}, which was rejected: ${existing.result ?? ""}`,
+        code: "rejected_duplicate",
+      };
+    }
+    // Hand back the actionable verdict, as dispatch does: approve, or narrow?
+    if (existing.status === "needs_approval") {
+      // Judged again as the path stands NOW — each outcome needs a
+      // different next step, and only one of them is "it was approved".
+      const now = classifyForRecord(db, cfg, validatedCwd);
+      if (now.kind === "needs_approval") {
+        return {
+          ok: true,
+          data: { status: "needs_approval", path: validatedCwd, task_id: existing.task_id, reason: now.reason, deduplicated: true },
+        };
+      }
+      if (now.kind === "rejected") {
+        return {
+          ok: false,
+          error: `request_key matches task ${existing.task_id}, which awaited approval; its path is now refused: ${now.error}`,
+          code: now.code,
+        };
+      }
+    }
+    return {
+      ok: true,
+      data: {
+        status: "duplicate", task_status: existing.status, task_id: existing.task_id, cwd: existing.path,
+        deduplicated: true, result: existing.result,
+      },
+    };
+  };
+  const duplicate = answerDuplicate();
+  if (duplicate) return duplicate;
+
   // Decided before classification, because whether this task will be run
   // decides whether the prompt rules apply to it at all.
-  const why = whyNotDeliver(cfg, input);
+  const why = whyNotDeliver(cfg, input, validatedCwd);
 
   // Judge first, then record the row already carrying its verdict — see
   // `classifyForExecution`. Nothing can claim a task that has not been
@@ -187,27 +255,38 @@ export function createTask(
         allowNetwork: cfg.dispatch.allow_network_default,
         // Mark the child as one delivery deep, so the cempala it starts
         // for itself will record further tasks instead of spawning.
-        extraEnv: { [DELIVERY_DEPTH_ENV]: String(deliveryDepth() + 1) },
+        extraEnv: childDepthEnv(),
       });
   // Same verdict shape either way for the recording below; `executable`
   // is the typed handle that carries the runner, and it exists only when
   // this task is deliverable.
   const verdict: RecordVerdict | ExecutableVerdict = executable ?? classifyForRecord(db, cfg, validatedCwd);
 
-  const record = (status: string, result: string | null, completed: boolean) =>
-    db.run(
-      `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?)`,
-      [id, input.description, input.created_by, input.assigned_to ?? null, validatedCwd, status, createdAt,
-       result, completed ? Date.now() : null],
-    );
+  /** Insert the judged row. False when a concurrent retry with this key got there first. */
+  const record = (status: string, result: string | null, completed: boolean): boolean => {
+    try {
+      db.run(
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, 'mailbox', ?, ?, ?, ?, ?)`,
+        [id, input.description, input.created_by, input.assigned_to ?? null, validatedCwd, status, createdAt,
+         result, completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint],
+      );
+      return true;
+    } catch (err) {
+      if (isRequestKeyCollision(err)) return false;
+      throw err;
+    }
+  };
+  // Another server inserted under this key first: its row is the task.
+  const lostRace = (): Result<CreateTaskOutput> =>
+    answerDuplicate() ?? { ok: false, error: "request_key collided but no task holds it", code: "invalid_state" };
 
   if (verdict.kind === "rejected") {
-    record("rejected", verdict.record, true);
+    if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
-    record("needs_approval", null, false);
+    if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
       // Pass through the verdict's reason so the caller can tell
@@ -215,7 +294,7 @@ export function createTask(
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  record("pending", null, false);
+  if (!record("pending", null, false)) return lostRace();
 
   // Allowed. The row exists and is claimable; now try to DELIVER it.
   if (why) {
@@ -356,6 +435,8 @@ export function createTask(
 function whyNotDeliver(
   cfg: AppConfig,
   input: CreateTaskInput,
+  /** Where the agent would run: a relative exec_command resolves there. */
+  validatedCwd: string,
 ): Extract<TaskDelivery, { delivery: "queued" }>["reason"] | null {
   if (input.deliver === false) return "not_requested";
   if (!input.assigned_to) return "unassigned";
@@ -382,37 +463,15 @@ function whyNotDeliver(
   // rather than a failed one — the spawn would otherwise throw and settle
   // the row as a failure that says nothing about being recoverable.
   const exe = cfg.agents[input.assigned_to as AgentId]?.exec_command?.[0];
-  if (!exe || !Bun.which(exe)) return "cli_unavailable";
+  // Resolved the way the launch will resolve it — against the task's own
+  // cwd — so the mailbox and dispatch agree on whether an agent exists.
+  if (!exe || !resolveExecutable(exe, validatedCwd)) return "cli_unavailable";
   return null;
 }
 
-/**
- * How many deliveries deep a chain may go. 1 means: a task you asked for
- * is delivered, and an agent working a delivered task may still CREATE
- * tasks — they are recorded and claimable — but nothing further is
- * spawned automatically. One hop is a handoff; unbounded hops are a
- * fork bomb with a credit card.
- */
-const MAX_DELIVERY_DEPTH = 1;
-
-/** The env var carrying the depth to a spawned agent's own cempala. */
-export const DELIVERY_DEPTH_ENV = "CEMPALA_DELIVERY_DEPTH";
-
-/** This server's delivery depth: 0 unless it is running under a delivery. */
-export function deliveryDepth(): number {
-  const raw = process.env[DELIVERY_DEPTH_ENV];
-  // Absent is the ONLY thing that counts as "not deep". An empty or
-  // whitespace-only value is a marker that failed to survive its trip
-  // rather than an absent one, and `Number("")` is 0 — so the loose check
-  // this replaces turned a corrupted marker into permission to keep
-  // delivering, which is the one direction this must never fail.
-  if (raw === undefined) return 0;
-  // Plain decimal digits only: no signs, no whitespace, no `0x10`, no
-  // `1e3`, all of which `Number` accepts and none of which cempala wrote.
-  if (!/^\d+$/.test(raw)) return MAX_DELIVERY_DEPTH;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) ? n : MAX_DELIVERY_DEPTH;
-}
+// The depth helpers live in delivery-depth.ts so `dispatch` enforces the
+// same one-hop limit; re-exported here for existing importers.
+export { MAX_DELIVERY_DEPTH, DELIVERY_DEPTH_ENV, deliveryDepth } from "./delivery-depth.ts";
 
 /**
  * The prompt a delivered agent receives.

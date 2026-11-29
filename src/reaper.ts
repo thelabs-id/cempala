@@ -93,16 +93,20 @@ export function sweepStaleTasks(db: DB, now: number = Date.now()): SweepResult {
     const result = reconciled.resultText.trim() ? reconciled.resultText : STALE_RESULT;
     const exitCode = reconciled.exitCode;
 
-    db.run(
+    // `pid IS ?` pins the verdict to the pid this sweep judged: a stalled
+    // launcher that publishes a live pid after our snapshot has made that
+    // judgement obsolete, and sweeping would fail a task that is running.
+    // Only rows actually settled here are counted.
+    const swept = db.run(
       `UPDATE tasks
           SET status = ?,
               result = ?,
               exit_code = ?,
               completed_at = ?
-        WHERE id = ? AND status = 'running'`,
-      [status, result, exitCode, now, r.id],
+        WHERE id = ? AND status = 'running' AND pid IS ?`,
+      [status, result, exitCode, now, r.id, r.pid],
     );
-    details.push({ task_id: r.id, old_status: r.status });
+    if (swept.changes > 0) details.push({ task_id: r.id, old_status: r.status });
   }
   return { swept: details.length, details };
 }

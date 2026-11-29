@@ -19,13 +19,22 @@ export interface ClaimTaskOutput {
   status: "claimed";
   assigned_to: string;
   claimed_at: number;
+  /**
+   * The full instructions. Claiming takes the task out of the inbox, whose
+   * preview is clipped, so this is where the claimant reads the work.
+   */
+  description: string;
+  cwd: string;
+  created_by: string | null;
 }
 
 export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput> {
   if (!input.task_id || !input.agent_id) {
     return { ok: false, error: "task_id and agent_id are required", code: "invalid_input" };
   }
-  const row = db.get<{ id: string; status: string }>(`SELECT id, status FROM tasks WHERE id = ?`, [input.task_id]);
+  const row = db.get<{ id: string; status: string; description: string; cwd: string; created_by: string | null }>(
+    `SELECT id, status, description, cwd, created_by FROM tasks WHERE id = ?`, [input.task_id],
+  );
   if (!row) {
     return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
   }
@@ -53,7 +62,10 @@ export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput
       code: "invalid_state",
     };
   }
-  return { ok: true, data: { task_id: input.task_id, status: "claimed", assigned_to: input.agent_id, claimed_at: now } };
+  return { ok: true, data: {
+    task_id: input.task_id, status: "claimed", assigned_to: input.agent_id, claimed_at: now,
+    description: row.description, cwd: row.cwd, created_by: row.created_by,
+  } };
 }
 
 // ensureAgent is imported from send-message.ts.

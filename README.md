@@ -19,7 +19,7 @@ Cempala is a local [MCP](https://modelcontextprotocol.io) server that gets Claud
 <img alt="Runtime dependencies: 1" src="https://img.shields.io/badge/runtime%20deps-1-2ea043" />
 </p>
 
-[Install](#install) · [Uninstall](#uninstalling) · [How it works](#how-it-works) · [Tools](#the-8-mcp-tools) · [Trust &amp; safety](#trust--safety-model) · [Configuration](#configuration) · [Development](#development)
+[Install](#install) · [Uninstall](#uninstalling) · [How it works](#how-it-works) · [Tools](#the-10-mcp-tools) · [Trust &amp; safety](#trust--safety-model) · [Configuration](#configuration) · [Development](#development)
 
 <sub>Part of the <b>theLabs</b> product family, alongside Dalang and Kayon.</sub>
 
@@ -50,7 +50,9 @@ A mailbox task is delivered under `dispatch`'s policy, by the same code — the 
 
 Because delivery runs on the task's own row, that row is settled from the agent's output whether or not the agent ever calls `complete_task` — and if it *does* call it, its own verdict stands: every reconciliation path only writes a row still marked `running`, so the first writer to reach a terminal state owns it. The same guard means a `claim_task` that lands first wins and nothing is spawned over it.
 
-Delivery goes one hop. An agent working a delivered task can still create tasks, but they are recorded rather than started — one handoff is a handoff, while a chain that delivers each time it is delivered to is a fork bomb with a credit card.
+Delivery goes one hop, and so does `dispatch`. An agent that Cempala started, by either route, can still create tasks, but they are recorded rather than started, and a `dispatch` it makes is refused with `code: "nested_dispatch"` (and recorded, like every other verdict) — one handoff is a handoff, while a chain that delivers each time it is delivered to is a fork bomb with a credit card.
+
+**The prompt reaches the agent intact, or the agent is not started.** Codex, Claude and OpenCode receive the prompt on stdin, not as a command-line argument. That matters on Windows, where npm installs `codex` and `opencode` as `.cmd` shims whose arguments `cmd.exe` re-parses: a multi-line prompt used to arrive cut at its first line break, with `%NAME%` expanded from the environment, while the run reported success. Antigravity has no plain-text stdin mode and keeps its prompt on the command line — safe, because `agy` is a real executable — and if anything left on a command line is headed for a `.cmd`/`.bat` file that would corrupt it (a line break, or a `%…%` span), the dispatch is rejected before launch with `code: "prompt_transport"` instead of delivering a fragment.
 
 **Work nobody was started for still gets noticed.** Any MCP client can join the mailbox — identities are created on first use — but only the four mapped CLIs can be spawned, so a task assigned to anyone else would just sit there. Nothing in MCP lets a server interrupt an agent that isn't currently asking it something, and none of these agents is a daemon. So the reply to a call the agent *did* make carries an `inbox` — its unread message count, and the tasks waiting for it described well enough to act on (id, description, folder, who asked) — on every tool, not just the mailbox ones. It's absent when there's nothing waiting, so its presence is the signal. Identity there is whatever the caller says it is, the same trust `check_messages` already extends; this is the local cooperative model, not privacy. This is a pull model told honestly: an agent that never calls Cempala at all still learns nothing, which is exactly why delivery exists alongside it.
 
@@ -59,6 +61,8 @@ Every valid `dispatch` and every assigned task is recorded, whatever the outcome
 For OpenCode, these directions are independent. The installer registers Cempala as an MCP server when the `opencode` CLI is on `PATH`, which is what lets **OpenCode call Cempala**; for **Cempala to dispatch work to OpenCode**, that CLI also needs a working provider configured. Either direction works without the other.
 
 **Long dispatches survive the caller's own MCP timeout.** A `dispatch` may legitimately wait up to 600 seconds, but MCP clients time out tool calls on their own clock — 60 seconds by default in the MCP SDK, which OpenCode inherits unless a per-server `timeout` is configured. Without countermeasures the handoff dies invisibly: Cempala runs the target agent to completion and records the result, while the caller gave up minutes earlier and reports the dispatch as non-responsive. So whenever a caller sends a `progressToken` with the tool call (OpenCode sends one on every call), Cempala emits a `notifications/progress` heartbeat every 10 seconds until the tool returns, and clients that reset their timeout on progress — OpenCode enables `resetTimeoutOnProgress` for all MCP calls — keep the request alive for as long as the work honestly continues. Callers that send no token keep their own timeout policy; for those, ask for a short `wait_seconds` and poll `check_task`.
+
+**Retrying is safe when you pass a `request_key`.** If a reply is lost anyway, a blind retry would run the agent a second time — two runs, two bills, possibly two sets of edits. `dispatch` and `create_task` both take an optional `request_key` (unique per `created_by`; a UUID is ideal). A retry with a key already used returns the original task as `status: "duplicate"`, with its current `task_status`, and starts nothing; a unique index enforces this even when two Cempala servers race on one database. Reusing a key for *different* work — including the same prompt with a different `allow_network`, `allowed_tools` or `deliver` — is refused with `code: "request_key_conflict"`; the comparison is against a fingerprint fixed when the task was recorded, so a later `claim_task` doesn't turn an exact retry into a conflict. A retry of a request that needed approval returns the `needs_approval` verdict again, with its `reason`. Without a key, `list_tasks` is the way to find the task the lost reply was about.
 
 ## Highlights
 
@@ -75,7 +79,13 @@ For OpenCode, these directions are independent. The installer registers Cempala 
 - **At least one agent CLI**, on `PATH`: [Claude Code](https://claude.com/claude-code) (`claude`), [Codex](https://developers.openai.com/codex/cli) (`codex`), [Antigravity](https://antigravity.google/docs/cli) (`agy`), and/or [OpenCode](https://opencode.ai) (`opencode`). Install more than one to hand work in either direction.
 - **Each CLI must be ready for non-interactive use.** This is the requirement people trip over. Cempala holds no API keys and never talks to a model itself — it shells out to the installed agent CLIs and lets each one use its own credentials or provider configuration. If a CLI session has expired or its provider is unavailable, handoffs to that agent fail, often with an authentication or provider error such as `401`.
 
-Check before you start:
+Once Cempala is installed, one command checks all of this, plus the config, the database, and which binary every client's registration actually points at:
+
+```sh
+cempala --doctor --probe
+```
+
+`--probe` sends each installed agent one tiny real request (so it uses a little provider quota) and reports any that fail headlessly; leave it off for a check that only reads. The doctor leaves your config, registrations, and database contents and schema untouched — SQLite itself may create the database's `-wal`/`-shm` sidecar files if they are missing, which a read-only reader needs — and it exits non-zero when a check fails. To check by hand instead:
 
 ```sh
 claude -p "reply with OK"
@@ -200,17 +210,19 @@ The uninstaller removes the registrations it can manage, the `PATH` entry and th
 
 `--dry-run` (`-DryRun` on Windows) prints the actions it would take and changes nothing. It doesn't invoke the agent CLIs at all, so it shows what would be attempted rather than predicting whether each step would succeed.
 
-## The 8 MCP tools
+## The 10 MCP tools
 
 | Tool | What it does | Spec |
 |---|---|---|
 | `send_message` | Write a row to the `messages` table. | FR-1 |
 | `check_messages` | Return unread (or all, with `since`) messages addressed to an agent; mark read. | FR-2 |
 | `create_task` | Hand a task to another agent: validates the `cwd` (and, for a task that will actually be run, the prompt), records the task carrying that verdict (denials and escalations included, for the audit trail), then runs the assignee in the background and returns immediately. `delivery` says whether the assignee was started (`dispatched`) or the task was only recorded (`queued`, with a reason); `deliver: false` records without starting anyone. | FR-3 |
-| `claim_task` | Claim a pending task; fails for non-`pending` states. Needed only for a `queued` task — a delivered one is already running. | FR-4 |
+| `claim_task` | Claim a pending task; fails for non-`pending` states. Needed only for a `queued` task — a delivered one is already running. Returns the full description, since the inbox only carries a clipped preview. | FR-4 |
 | `complete_task` | Mark a claimed/running task `completed` or `failed`. | FR-5 |
 | `dispatch` | Synchronously run a prompt in the target agent's CLI — `target_agent` is `"claude"`, `"codex"`, `"antigravity"` or `"opencode"`. Returns the result, or `running` at the wait timeout. A `completed`, `failed` or `running` result carries `network_enforcement`, saying what was actually applied. `needs_approval` results carry a `reason` (`"outside_home"` or `"ancestor_of_denylist"`) so the caller can tell "approve this path" from "narrow the cwd". | FR-6 |
-| `check_task` | Read current task state; reconciles a `running` task whose process has died. | FR-7 |
+| `check_task` | Read current task state and its full description; reconciles a `running` task whose process has died. | FR-7 |
+| `list_tasks` | Find tasks without knowing their ids — filter by `status`, `assigned_to`, `created_by`, `since`; newest first, paged with `next_cursor`. The way back to a dispatch whose reply was lost to a client-side timeout. Read-only. | — |
+| `cancel_task` | Stop a task and its process tree. Two facts are reported separately: `cancelled` (the task is closed as cancelled) and `terminated` (the process tree is *known* to be gone — on macOS/Linux every member of its process group, not just the leader). It never signals a pid whose OS start time doesn't match the one recorded at launch, since a stored pid can be reused by an unrelated process. When termination can't be confirmed (e.g. a Windows shim that already exited, orphaning its agent), the request is recorded and the task reported `running` with `cancel_requested: true`; whatever settles it later — including the agent's own `complete_task` — records it as cancelled with any late output attached, while `terminated` stays false because nobody saw it stop. A finished task keeps its result. Cancelled tasks are stored as `failed` with `cancelled: true`, so a database shared with an older Cempala stays valid. | — |
 | `approve_path` | Persist a path outside the home into `approved_paths`. Denylisted paths cannot be approved. | FR-7a |
 
 Every call is logged to `audit_log` with timing, args, and a short result summary. A reaper (FR-17) runs on every tool call and clears `running` tasks that are over 30 minutes old and no longer live, recording what actually happened rather than blanket-failing them. A dead process ID on its own is deliberately not treated as a failed task: on Windows the agent CLIs run behind a launcher shim, so the recorded PID can die while the agent works on and finishes.
@@ -372,7 +384,7 @@ The uninstaller suite leans hardest on the failure modes, because those are the 
 
 ## Architecture
 
-- `src/index.ts`: MCP server entrypoint. Handles `--init`, `--register-antigravity`, `--unregister-antigravity`, `--unregister-opencode`, `--remove-path-block`, `--version`, `--help`; otherwise starts the stdio MCP server.
+- `src/index.ts`: MCP server entrypoint. Handles `--init`, `--doctor`, `--register-antigravity`, `--unregister-antigravity`, `--unregister-opencode`, `--remove-path-block`, `--version`, `--help`; otherwise starts the stdio MCP server.
 - `src/register-opencode.ts`: the *removal* half of the OpenCode registration, and only that half. Adding is `opencode mcp add`, which is non-interactive, idempotent, and comment-preserving — when a CLI ships a working subcommand, using it beats reimplementing it. There is no `opencode mcp remove`, so this is a byte-level cut through the JSONC rather than a parse-and-reserialise: reserialising would strip the comments the installer was careful to keep. Refuses anything it cannot scan confidently.
 - `src/register-antigravity.ts`: the `mcp_config.json` merge, and its inverse. Lives in the binary rather than in the two installers, because a correct JSON merge in bash means depending on `jq` or `python3`, and writing it twice — once in bash, once in PowerShell — is two implementations of one rule. Takes an advisory lock, verifies the file hasn't changed since it was read, and backs up before writing.
 - `src/uninstall-path-block.ts`: removes the `PATH` block `install.sh` writes. Here rather than in `uninstall.sh` for the same reason — except that this block is *written* in bash, so the writer and the remover genuinely are in two languages. They cannot share code: `install.sh` is fetched over the network and executed directly, so it has no sibling files to source. A unit test reads `install.sh` and asserts the marker and body constants still match, and that assertion is the only thing keeping the two in step.

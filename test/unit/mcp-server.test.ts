@@ -166,16 +166,18 @@ describe("MCP server (end-to-end via stdio)", () => {
       const r = await s.readOne();
       expect(r?.id).toBe(2);
       const tools = (r?.result as { tools?: { name: string }[] })?.tools ?? [];
-      expect(tools.length).toBe(8);
+      expect(tools.length).toBe(10);
       const names = tools.map((t) => t.name).sort();
       expect(names).toEqual([
         "approve_path",
+        "cancel_task",
         "check_messages",
         "check_task",
         "claim_task",
         "complete_task",
         "create_task",
         "dispatch",
+        "list_tasks",
         "send_message",
       ]);
     } finally { s.close(); }

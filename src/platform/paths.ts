@@ -83,20 +83,22 @@ export function openCodeConfigCandidates(): string[] {
   ];
 }
 
-/** Where the Windows installer drops the binary (separate from state). */
-export const WINDOWS_BIN_DIR = process.env.LOCALAPPDATA
-  ? join(process.env.LOCALAPPDATA, "Cempala", "bin")
-  : null;
+/**
+ * Where both installers put the binary: `~/.cempala/bin`, on every platform.
+ *
+ * Deliberately never under `AppData` on Windows. Some agent clients run MCP
+ * children with a redirected view of `AppData\Local`, so a binary there is
+ * invisible to exactly the processes that need to launch it. (This module
+ * used to export a `%LOCALAPPDATA%\Cempala\bin` location for Windows; the
+ * installer had already moved off it, and nothing read it.)
+ */
+export const INSTALL_BIN_DIR = join(CEMPALA_HOME_DIR, "bin");
 
-/** Where the macOS/Linux installer drops the binary. */
-export const UNIX_BIN_DIR = join(CEMPALA_HOME_DIR, "bin");
-
-/** The directory the installer should drop the binary into, per platform. */
-export function installerBinDir(): string {
-  return process.platform === "win32"
-    ? (WINDOWS_BIN_DIR ?? join(CEMPALA_HOME_DIR, "bin"))
-    : UNIX_BIN_DIR;
-}
+/** The full path the installers write the executable to. */
+export const INSTALLED_BINARY_PATH = join(
+  INSTALL_BIN_DIR,
+  process.platform === "win32" ? "cempala.exe" : "cempala",
+);
 
 /**
  * Expand a leading `~/` (or `~`) against the home directory, in place.

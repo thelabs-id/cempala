@@ -56,7 +56,11 @@ beforeEach(() => {
   // the wrong work would otherwise look identical to delivery that worked.
   writeFileSync(
     join(scriptsDir, "agent.js"),
-    `const prompt = process.argv[process.argv.length - 1];
+    // The prompt arrives on stdin for every CLI that reads it there (see
+    // ResolvedArgv.stdin), and as the last argument only for antigravity.
+    `let prompt = "";
+     try { prompt = require("node:fs").readFileSync(0, "utf-8"); } catch {}
+     if (!prompt) prompt = process.argv[process.argv.length - 1];
      console.log(JSON.stringify({ result: "AGENT RAN: " + (prompt.includes("SENTINEL-WORK") ? "got the work" : "wrong prompt") }));`,
   );
   // A private trust root rather than a directory under the real home:

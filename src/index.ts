@@ -23,6 +23,8 @@ import { claimTask } from "./tools/claim-task.ts";
 import { completeTask } from "./tools/complete-task.ts";
 import { dispatch } from "./tools/dispatch.ts";
 import { checkTask } from "./tools/check-task.ts";
+import { listTasks } from "./tools/list-tasks.ts";
+import { cancelTask } from "./tools/cancel-task.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks } from "./reaper.ts";
@@ -172,6 +174,15 @@ if (ARGS.includes("--help") || ARGS.includes("-h")) {
   process.exit(0);
 }
 
+// `--doctor [--probe]` — diagnose, never repair. Exits 1 when any check
+// fails, so a script (or the installer) can act on it.
+if (ARGS.includes("--doctor")) {
+  const { runDoctor, formatChecks } = await import("./doctor.ts");
+  const checks = await runDoctor({ probe: ARGS.includes("--probe"), self: process.execPath, version: CEMPALA_VERSION });
+  process.stdout.write(`cempala doctor\n\n${formatChecks(checks)}`);
+  process.exit(checks.some((c) => c.level === "fail") ? 1 : 0);
+}
+
 function pkgVersion(): string {
   return CEMPALA_VERSION;
 }
@@ -185,6 +196,15 @@ function usage(): string {
     "  cempala --init    write a default config if absent",
     "  cempala --version print version and exit",
     "  cempala --help    print this message",
+    "",
+    "  cempala --doctor [--probe]",
+    "                    check the config, database, output directory, each",
+    "                    agent CLI, and which binary every client's registration",
+    "                    points at. --probe also sends one tiny real request per",
+    "                    agent to catch expired sign-ins (uses provider quota).",
+    "                    Leaves config, registrations and database contents and",
+    "                    schema untouched (SQLite may create the database's",
+    "                    -wal/-shm sidecars if absent); exits 1 if a check fails.",
     "",
     "  cempala --register-antigravity [binary-path]",
     "                    add cempala to Antigravity's global MCP config",
@@ -246,6 +266,10 @@ const server = new Server(
 const CALLER_ID_DESCRIPTION =
   "Optional: who is calling. Not used by this tool — it only lets the reply carry your `inbox` (tasks assigned to you and unread messages).";
 
+/** Shared by the two tools that start work, so the contract reads the same on both. */
+const REQUEST_KEY_DESCRIPTION =
+  "Optional idempotency key, unique per created_by (a UUID is ideal). Retrying with the same key returns the original task as status 'duplicate' and starts nothing — safe to retry after a client-side timeout.";
+
 const TOOL_DEFS = [
   tool("send_message", "Write a row to the messages table. No side effects beyond storage.", {
     type: "object",
@@ -279,10 +303,11 @@ const TOOL_DEFS = [
       assigned_to: { type: ["string", "null"], description: "Agent to hand the work to. One of claude, codex, antigravity, opencode is run in the background; any other id is recorded and surfaced to that agent through the `inbox` on its own tool results." },
       cwd: { type: "string" },
       deliver: { type: ["boolean", "null"], description: "Default true. Set false to record the task without running anyone, leaving it for a manual claim_task." },
+      request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
     },
     required: ["description", "created_by", "cwd"],
   }),
-  tool("claim_task", "Claim a pending task; fails for non-pending states.", {
+  tool("claim_task", "Claim a pending task; fails for non-pending states. Returns the full task description — the inbox only shows a clipped preview.", {
     type: "object",
     properties: {
       task_id: { type: "string" },
@@ -312,14 +337,39 @@ const TOOL_DEFS = [
       allowed_tools: { type: ["array", "null"], items: { type: "string" }, description: "Narrows Claude's built-in tools by intersection. No-op for codex, antigravity, and opencode, which have no argv-level tool allowlist." },
       allow_network: { type: ["boolean", "null"], description: "Whether the spawned agent may reach the network. The result's network_enforcement says what was actually applied: OpenCode false is tools_only (web tools denied; Bash remains available); antigravity false is not_enforceable because agy has no argv-level network switch." },
       created_by: { type: ["string", "null"] },
+      request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
     },
     required: ["target_agent", "prompt", "cwd"],
   }),
-  tool("check_task", "Read a task's current status; reconciles 'running' tasks whose process has exited.", {
+  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited.", {
     type: "object",
     properties: {
       task_id: { type: "string" },
       agent_id: { type: ["string", "null"], description: CALLER_ID_DESCRIPTION },
+    },
+    required: ["task_id"],
+  }),
+  tool("list_tasks", "Find tasks without knowing their ids — e.g. to recover the task_id of a dispatch whose reply was lost to a client timeout. Filters combine; newest first; page with next_cursor. Descriptions are previews: check_task returns the full text and reconciles a running task.", {
+    type: "object",
+    properties: {
+      status: {
+        type: ["string", "array", "null"],
+        items: { type: "string" },
+        description: "One status or several: pending, needs_approval, claimed, running, completed, failed, rejected.",
+      },
+      assigned_to: { type: ["string", "null"] },
+      created_by: { type: ["string", "null"] },
+      since: { type: ["number", "null"], description: "Unix ms; only tasks created at or after this." },
+      limit: { type: ["number", "null"], description: "Default 20, max 100." },
+      cursor: { type: ["string", "null"], description: "next_cursor from the previous page." },
+      agent_id: { type: ["string", "null"], description: CALLER_ID_DESCRIPTION },
+    },
+  }),
+  tool("cancel_task", "Stop a task and its process tree. Reports two separate facts: cancelled (the task is closed as cancelled; stored as status failed) and terminated (its process tree is known to be gone). A clean cancel is both. When the process cannot be verified or reached, returns status running with cancel_requested: true and the reason; the task is recorded as cancelled when it next settles, but terminated stays false. A task that already finished keeps its result; a leftover process of it is still stopped if it can be verified.", {
+    type: "object",
+    properties: {
+      task_id: { type: "string" },
+      agent_id: { type: ["string", "null"], description: "Who is cancelling; recorded in the result." },
     },
     required: ["task_id"],
   }),
@@ -523,6 +573,10 @@ async function dispatchCall(name: string, args: Record<string, unknown>, db: DB,
       return dispatch(db, cfg, args as unknown as Parameters<typeof dispatch>[2]);
     case "check_task":
       return checkTask(db, args as unknown as Parameters<typeof checkTask>[1]);
+    case "list_tasks":
+      return listTasks(db, args as unknown as Parameters<typeof listTasks>[1]);
+    case "cancel_task":
+      return cancelTask(db, args as unknown as Parameters<typeof cancelTask>[1]);
     case "approve_path":
       return approvePath(db, cfg, args as unknown as Parameters<typeof approvePath>[2]);
     default:

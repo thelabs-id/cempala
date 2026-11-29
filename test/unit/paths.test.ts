@@ -61,6 +61,18 @@ describe("security/paths.ts — isInside (AC-11)", () => {
     expect(isInside(nested, root)).toBe(true);
   });
 
+  test.skipIf(process.platform === "win32")(
+    "POSIX: a trailing backslash is part of a name, not a separator",
+    () => {
+      // On POSIX `/tmp/acme\` is a directory whose name ends in a backslash,
+      // and `/tmp/acme\evil` is its SIBLING. Treating `\` as a separator
+      // made the sibling look contained. Non-existent paths canonicalize
+      // lexically, so this needs no fixture.
+      expect(isInside("/tmp/acme\\evil", "/tmp/acme\\")).toBe(false);
+      expect(isInside("/tmp/acme\\/child", "/tmp/acme\\")).toBe(true);
+    },
+  );
+
   test("filesystem-root containment (P2 fix)", () => {
     // When the root is a filesystem root like "/" (POSIX) or "D:\\" (Windows),
     // canonicalize() leaves the trailing separator. The isInside check must

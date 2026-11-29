@@ -286,7 +286,9 @@ describe("resolveAntigravityArgv (AC-13)", () => {
 describe("resolveOpenCodeArgv (AC-13)", () => {
   test("uses non-interactive JSON event output and exposes a runtime policy", () => {
     const r = resolveOpenCodeArgv(CFG, "do thing", false);
-    expect(r.argv).toEqual(["opencode", "run", "--format", "json", "--title", "", "do thing"]);
+    // No positional message: the prompt travels on stdin (ResolvedArgv.stdin).
+    expect(r.argv).toEqual(["opencode", "run", "--format", "json", "--title", ""]);
+    expect(r.stdin).toBe("do thing");
     expect(r.network_enforcement).toBe("tools_only");
     const policy = JSON.parse(r.env?.OPENCODE_CONFIG_CONTENT ?? "{}");
     expect(policy.permission.external_directory).toBe("deny");
@@ -301,7 +303,7 @@ describe("resolveOpenCodeArgv (AC-13)", () => {
       agents: { ...CFG.agents, opencode: { ...CFG.agents.opencode, model: "opencode/big-pickle" } },
     };
     expect(resolveOpenCodeArgv(cfg, "do thing", false).argv)
-      .toEqual(["opencode", "run", "--format", "json", "--title", "", "--model", "opencode/big-pickle", "do thing"]);
+      .toEqual(["opencode", "run", "--format", "json", "--title", "", "--model", "opencode/big-pickle"]);
   });
 
   test("network-enabled runs allow OpenCode web tools and report allowed", () => {

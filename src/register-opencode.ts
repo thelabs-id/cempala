@@ -178,6 +178,32 @@ export function isScannableJsonc(text: string): boolean {
 }
 
 /**
+ * The `command` array registered under `mcp.<key>`, for `cempala --doctor`.
+ *
+ * `null` when there is no such entry; throws when the file cannot be read
+ * as JSONC. Uses the same scanner the removal does, so "is cempala
+ * registered here" has one answer whichever tool asks.
+ */
+export function readServerCommand(text: string, key: string): string[] | null {
+  if (!text.trim()) return null;
+  const rootStart = skipTrivia(text, text.charCodeAt(0) === 0xfeff ? 1 : 0);
+  if (text[rootStart] !== "{") throw new JsoncError("the top level is not an object");
+  const mcp = objectMembers(text, rootStart).members.find((m) => m.key === "mcp");
+  if (!mcp || text[mcp.valueStart] !== "{") return null;
+  const entry = objectMembers(text, mcp.valueStart).members.find((m) => m.key === key);
+  if (!entry || text[entry.valueStart] !== "{") return null;
+  const command = objectMembers(text, entry.valueStart).members.find((m) => m.key === "command");
+  if (!command) return null;
+  // The array itself is plain JSON in every config OpenCode writes; one
+  // carrying comments inside the brackets is reported unreadable, not guessed.
+  const value: unknown = JSON.parse(text.slice(command.valueStart, command.valueEnd));
+  if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) {
+    throw new JsoncError(`"command" is not an array of strings`);
+  }
+  return value as string[];
+}
+
+/**
  * Cut `mcp.<key>` out of a JSONC document, preserving every other byte.
  *
  * Deliberately narrow: it removes one member of one object and leaves an

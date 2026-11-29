@@ -152,6 +152,23 @@ export interface ResolvedArgv {
   argv: string[];
   /** Environment variables that must accompany this one dispatch. */
   env?: Record<string, string>;
+  /**
+   * The prompt, when it is delivered on the child's stdin instead of argv.
+   *
+   * Absent means the prompt is somewhere in `argv`. Present means `argv`
+   * carries NO prompt text at all, and spawn must feed this to stdin.
+   *
+   * stdin is the default wherever the CLI is verified to read it, because
+   * argv is not a faithful channel on Windows. npm installs `codex` and
+   * `opencode` as `.cmd` shims, and a shim's arguments are re-parsed by
+   * cmd.exe. Measured on Windows 11 / Bun 1.3.14 against a shim: a prompt
+   * is cut at its first newline (a 1,611-char dispatch reached codex as 77
+   * chars, and the run still reported `completed`), and `%VAR%` is expanded
+   * — `%PATH%` arrived as the whole PATH, so a prompt mentioning
+   * `%OPENAI_API_KEY%` would hand the secret to the model. The same bytes
+   * over stdin arrive intact on every CLI that reads it.
+   */
+  stdin?: string;
   /** What kind of network enforcement is actually in effect (FR-13). */
   network_enforcement: NetworkEnforcement;
   /** Human-readable summary, for logs and tests. */
@@ -211,9 +228,12 @@ export function resolveCodexArgv(
     argv.push("-c", "sandbox_workspace_write.network_access=true");
   }
   argv.push("--json");
-  argv.push(prompt);
+  // `-` = "read the instructions from stdin" (`codex exec --help`). Never
+  // the prompt itself: see ResolvedArgv.stdin for what argv does to it.
+  argv.push("-");
   return {
     argv,
+    stdin: prompt,
     network_enforcement: allow_network ? "allowed" : "sandboxed",
     description: `codex exec ${allow_network ? "workspace-write(net=on)" : "workspace-write(net=off)"}`,
   };
@@ -234,12 +254,10 @@ export function resolveCodexArgv(
  * matches the spec's "WebFetch / WebSearch are never in the baseline
  * and are governed solely by `allow_network`" rule.)
  *
- * Implementation note: claude `-p` is positional in spirit — when the
- * prompt follows the other flags as the last argument, the CLI's input
- * parser fails to recognize it as the prompt and falls back to expecting
- * stdin. The fix is to put the prompt immediately after `-p`, before
- * the rest of the flags. The spec doesn't pin this layout but it is the
- * one that actually works in the current CLI.
+ * The prompt travels on stdin, not argv (see ResolvedArgv.stdin): with no
+ * prompt argument, `claude -p` reads it from stdin. That also retires the
+ * old layout constraint — a prompt placed after the flags was not
+ * recognized — because there is no prompt in argv to place.
  */
 export function resolveClaudeArgv(
   cfg: AppConfig,
@@ -248,9 +266,8 @@ export function resolveClaudeArgv(
   allowed_tools?: string[] | null,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.claude;
-  // exec_command is e.g. ["claude", "-p"]; the prompt goes RIGHT after
-  // -p, then the rest of the flags follow.
-  const argv: string[] = [...a.exec_command, prompt];
+  // exec_command is e.g. ["claude", "-p"]; the prompt arrives on stdin.
+  const argv: string[] = [...a.exec_command];
 
   // 1. Start from the baseline. WebFetch/WebSearch are NEVER in the
   //    baseline — `allow_network` is the only thing that adds them.
@@ -298,6 +315,7 @@ export function resolveClaudeArgv(
 
   return {
     argv,
+    stdin: prompt,
     network_enforcement: allow_network ? "allowed" : "tools_only",
     description: `claude -p ${allow_network ? "tools=baseline+web" : "tools=baseline,web-denied"}`,
   };
@@ -341,8 +359,16 @@ export function resolveAntigravityArgv(
   allow_network: boolean,
 ): ResolvedArgv {
   const a: AgentConfig = cfg.agents.antigravity;
-  // exec_command is e.g. ["agy", "-p"]; like claude's `-p`, the prompt is
-  // the flag's value and goes immediately after it.
+  // exec_command is e.g. ["agy", "-p"]; the prompt is the flag's value and
+  // goes immediately after it.
+  //
+  // The one agent still on argv, because agy has no plain-text stdin mode:
+  // measured against agy 1.1.x, `-p` with no value is an error and `-p -`
+  // sends a literal "-" as the prompt (only `--input-format stream-json`
+  // reads stdin, and it changes the output protocol). agy installs as a
+  // real .exe, so its argv never passes through cmd.exe; if a config points
+  // `exec_command` at a shim instead, spawn's transport check refuses a
+  // prompt the shim would corrupt rather than delivering a fragment.
   const argv: string[] = [...a.exec_command, prompt];
 
   // Anchor agy to the validated cwd. This is NOT optional garnish, and it
@@ -462,9 +488,12 @@ export function resolveOpenCodeArgv(
   // failures surface sooner.
   const argv = [...a.exec_command, "--format", "json", "--title", ""];
   if (a.model) argv.push("--model", a.model);
-  argv.push(prompt);
+  // No positional message: `opencode run` then reads the message from
+  // stdin. Verified from OpenCode's own stored session, which held the
+  // multi-line, %-bearing test prompt byte for byte.
   return {
     argv,
+    stdin: prompt,
     network_enforcement: allowNetwork ? "allowed" : "tools_only",
     description: allowNetwork
       ? "opencode run format=json permissions=workspace,net=allowed"

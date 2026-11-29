@@ -22,6 +22,8 @@ export interface CompleteTaskOutput {
   task_id: string;
   status: "completed" | "failed";
   completed_at: number;
+  /** True when a cancel requested earlier made this a cancellation. */
+  cancelled: boolean;
 }
 
 export function completeTask(db: DB, input: CompleteTaskInput): Result<CompleteTaskOutput> {
@@ -74,5 +76,20 @@ export function completeTask(db: DB, input: CompleteTaskInput): Result<CompleteT
       code: "invalid_state",
     };
   }
-  return { ok: true, data: { task_id: input.task_id, status: input.status, completed_at: now } };
+  // Report what the row now HOLDS, not what was asked for: a cancel
+  // requested before this call turns it into a cancellation
+  // (POST_MIGRATION_SQL), and telling the agent "completed" would contradict
+  // every later check_task.
+  const stored = db.get<{ status: string; cancelled_at: number | null }>(
+    `SELECT status, cancelled_at FROM tasks WHERE id = ?`, [input.task_id],
+  );
+  return {
+    ok: true,
+    data: {
+      task_id: input.task_id,
+      status: (stored?.status ?? input.status) as CompleteTaskOutput["status"],
+      completed_at: now,
+      cancelled: (stored?.cancelled_at ?? null) !== null,
+    },
+  };
 }

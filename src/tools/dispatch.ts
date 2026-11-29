@@ -33,13 +33,16 @@ import type { AppConfig } from "../config.ts";
 import { evaluateTrustBoundary } from "../security/trust-boundary.ts";
 import { effectivePathDenylist, matchPromptDenylist, matchAbsolutePathDenylist } from "../security/denylist.ts";
 import { canonicalize } from "../security/paths.ts";
+import { ensureAbsolute, expandHome } from "../platform/paths.ts";
 import { resolveAgentArgv, type AgentId, type NetworkEnforcement } from "./agent-args.ts";
 import { AGENT_IDS } from "../config.ts";
 import { parseAgentOutput, reconcileOutcome } from "./agent-output.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./task-liveness.ts";
-import { spawnDetached, isAlive, makeOutputFile } from "../platform/spawn.ts";
+import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processStartTime, terminateTree, TASK_ID_ENV } from "../platform/spawn.ts";
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
+import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
+import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
 
 export interface DispatchInput {
   target_agent: AgentId;
@@ -55,6 +58,31 @@ export interface DispatchInput {
   allowed_tools?: string[] | null;
   allow_network?: boolean | null;
   created_by?: string | null;
+  /**
+   * Idempotency key, unique per created_by. A retry carrying a key already
+   * used returns that task (`deduplicated: true`) and starts nothing.
+   */
+  request_key?: string | null;
+}
+
+/**
+ * The answer to a retry: the task originally recorded under its
+ * `request_key`, as it stands now. Poll check_task with `task_id` if it is
+ * still running.
+ */
+export interface DispatchDuplicate {
+  /** Distinct on purpose, so a duplicate is never mistaken for a fresh run. */
+  status: "duplicate";
+  /** The original task's own status. */
+  task_status: string;
+  task_id: string;
+  deduplicated: true;
+  result: string | null;
+  exit_code: number | null;
+  /** As recorded when the run started; null when it never started. */
+  network_enforcement: NetworkEnforcement | null;
+  /** Guidance, when the original outcome needs a different next step now. */
+  detail?: string;
 }
 
 export type DispatchOutput =
@@ -76,13 +104,13 @@ export type DispatchOutput =
   //     (e.g. `cwd: ~` contains `~/.ssh`) as a subpath. Approval is
   //     not possible; the user must NARROW the cwd to a subdirectory
   //     that is not a denylist ancestor.
-  | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist" };
+  | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist"; deduplicated?: true };
 
 export async function dispatch(
   db: DB,
   cfg: AppConfig,
   input: DispatchInput,
-): Promise<Result<DispatchOutput>> {
+): Promise<Result<DispatchOutput | DispatchDuplicate>> {
   if (!input.target_agent || !input.prompt || !input.cwd) {
     return { ok: false, error: "target_agent, prompt, and cwd are required", code: "invalid_input" };
   }
@@ -187,6 +215,108 @@ export async function dispatch(
   // holding SQLite's single writer lock across the filesystem work policy
   // does. See `classifyForExecution`. Every outcome is still a recorded
   // row (G2): a rejection is inserted as `rejected`, not dropped.
+  // Idempotency: a retry carrying a key already recorded answers with that
+  // task and starts nothing. Checked before any verdict is written, so a
+  // retry has no side effects at all.
+  const requestKey = input.request_key ?? null;
+  const keyProblem = requestKeyProblem(requestKey);
+  if (keyProblem) return { ok: false, error: keyProblem, code: "invalid_input" };
+  // Everything that defines this request, execution options included —
+  // a retry that changes any of them is different work, not a duplicate.
+  const fingerprint = requestFingerprint({
+    // The cwd as REQUESTED (absolutized, symlinks not followed): what the
+    // path resolves to can change between attempts — that is a fact about
+    // the filesystem to re-judge, not a different request.
+    via: "dispatch", target_agent: input.target_agent, prompt: input.prompt, cwd: requestedPath(input.cwd),
+    allow_network: allowNetwork,
+    allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
+  });
+  const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
+    if (requestKey === null) return null;
+    const existing = findByRequestKey(db, createdBy, requestKey);
+    if (!existing) return null;
+    const mismatch = keyMismatch(existing, fingerprint);
+    if (mismatch) return { ok: false, error: mismatch, code: "request_key_conflict" };
+    if (existing.status === "rejected") {
+      return {
+        ok: false,
+        error: `request_key matches task ${existing.task_id}, which was rejected: ${existing.result ?? ""}`,
+        code: "rejected_duplicate",
+      };
+    }
+    // The caller whose first reply was lost needs the ACTIONABLE answer, not
+    // just "duplicate": approve the path, or narrow the cwd? The reason is
+    // re-derived from the path as it stands now.
+    if (existing.status === "needs_approval") {
+      // Judged again as the path stands NOW — each outcome needs a
+      // different next step, and only one of them is "it was approved".
+      const now = classifyForRecord(db, cfg, validatedCwd);
+      if (now.kind === "needs_approval") {
+        return {
+          ok: true,
+          data: { status: "needs_approval", path: validatedCwd, task_id: existing.task_id, reason: now.reason, deduplicated: true },
+        };
+      }
+      if (now.kind === "rejected") {
+        return {
+          ok: false,
+          error: `request_key matches task ${existing.task_id}, which awaited approval; its path is now refused: ${now.error}`,
+          code: now.code,
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          status: "duplicate", task_status: existing.status, task_id: existing.task_id, deduplicated: true,
+          result: existing.result, exit_code: existing.exit_code, network_enforcement: existing.network_enforcement,
+          detail: "the path has been approved since; submit the work again with a NEW request_key to run it",
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        status: "duplicate", task_status: existing.status, task_id: existing.task_id, deduplicated: true,
+        result: existing.result, exit_code: existing.exit_code, network_enforcement: existing.network_enforcement,
+      },
+    };
+  };
+  const duplicate = answerDuplicate();
+  if (duplicate) return duplicate;
+
+  /** Insert the judged row. False when a concurrent retry with this key got there first. */
+  const record = (status: string, result: string | null, completed: boolean): boolean => {
+    try {
+      db.run(
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?)`,
+        [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
+         completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint],
+      );
+      return true;
+    } catch (err) {
+      if (isRequestKeyCollision(err)) return false;
+      throw err;
+    }
+  };
+  // Lost the insert race to another server handling the same retry: the
+  // index refused ours, so the other row is the task — answer with it.
+  const lostRace = (): Result<DispatchOutput | DispatchDuplicate> =>
+    answerDuplicate() ?? { ok: false, error: "request_key collided but no task holds it", code: "invalid_state" };
+
+  // One hop, on this route as on the mailbox's. This server is running
+  // underneath an agent cempala itself started, and that agent asking for
+  // yet another agent is how A→B→A→… chains run up provider bills with
+  // nothing obviously wrong at any single step. The mailbox can degrade to
+  // "recorded, not started"; a synchronous dispatch has nothing to degrade
+  // to, so it is refused — and still recorded, like every other verdict.
+  if (deliveryDepth() >= MAX_DELIVERY_DEPTH) {
+    const why = `nested dispatch refused: this server is already ${deliveryDepth()} hop(s) deep ` +
+      `under a cempala-started agent (limit ${MAX_DELIVERY_DEPTH}); use create_task to record the work instead`;
+    if (!record("rejected", why, true)) return lostRace();
+    return { ok: false, error: why, code: "nested_dispatch" };
+  }
+
   const verdict = classifyForExecution(db, cfg, {
     taskId: id,
     target_agent: input.target_agent,
@@ -194,33 +324,33 @@ export async function dispatch(
     validatedCwd,
     allowNetwork,
     allowedTools: input.allowed_tools,
+    // Mark the child one hop deep, so the cempala it starts for itself
+    // refuses further dispatches and only records further tasks.
+    extraEnv: childDepthEnv(),
   });
 
-  const record = (status: string, result: string | null, completed: boolean) =>
-    db.run(
-      `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?)`,
-      [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
-       completed ? Date.now() : null],
-    );
-
   if (verdict.kind === "rejected") {
-    record("rejected", verdict.record, true);
+    if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
-    record("needs_approval", null, false);
+    if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  record("pending", null, false);
+  if (!record("pending", null, false)) return lostRace();
   return verdict.run(
     clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );
 }
 
+
+/** A requested cwd made absolute, without following symlinks — the stable half of a request's identity. */
+export function requestedPath(cwd: string): string {
+  return ensureAbsolute(expandHome(cwd));
+}
 
 /**
  * The row as it actually stands, for a caller that just lost a race.
@@ -347,6 +477,8 @@ interface ExecutionPlan {
   taskId: string;
   validatedCwd: string;
   argv: string[];
+  /** The prompt, when it travels on stdin rather than in `argv`. */
+  stdin?: string;
   env: Record<string, string>;
   network_enforcement: NetworkEnforcement;
   outputDir: string;
@@ -460,17 +592,38 @@ export function classifyForExecution(
     cfg, p.target_agent, p.prompt, p.validatedCwd, p.allowNetwork,
     Array.isArray(p.allowedTools) ? [...p.allowedTools] : p.allowedTools,
   );
+
+  // Fail closed BEFORE launch when the command line cannot carry what it
+  // holds. Prompts normally travel on stdin, so this only fires for what is
+  // left on argv when argv0 is a Windows command script — and the
+  // alternative is not an error but a different, truncated request reaching
+  // the agent while the row reports success.
+  const transport = argvTransportProblem(resolved.argv, p.validatedCwd);
+  if (transport) {
+    return {
+      kind: "rejected",
+      error: `${transport}; rejected before launch`,
+      code: "prompt_transport",
+      record: `rejected before launch: ${transport}`,
+    };
+  }
+
   const plan: ExecutionPlan = {
     taskId: p.taskId,
     validatedCwd: p.validatedCwd,
     argv: [...resolved.argv],
+    stdin: resolved.stdin,
     // EXTRAS FIRST, resolver last — later keys win, so the resolver's env
     // survives a collision. The extras are cempala's own bookkeeping (the
     // delivery-depth marker); letting them land on top would let a
     // caller-influenced value displace an agent's resolved runtime policy,
     // which for OpenCode is the permission set itself
     // (OPENCODE_CONFIG_CONTENT).
-    env: { ...(p.extraEnv ?? {}), ...(resolved.env ?? {}) },
+    //
+    // TASK_ID_ENV rides with the extras: it is what lets cancel_task prove
+    // that a process group which outlived its leader is this task's
+    // (platform/spawn.ts, groupCarriesTask).
+    env: { ...(p.extraEnv ?? {}), [TASK_ID_ENV]: p.taskId, ...(resolved.env ?? {}) },
     network_enforcement: resolved.network_enforcement,
     outputDir: cfg.server.output_dir,
     maxWaitSeconds: cfg.dispatch.max_wait_seconds,
@@ -607,7 +760,7 @@ async function runTaskRow(
   // No `cfg` here on purpose: everything this function acts on was fixed
   // when the work was judged. Reading live config again is what let a
   // judged capability execute a different command line.
-  const resolved = { argv: p.argv, env: p.env, network_enforcement: p.network_enforcement };
+  const resolved = { argv: p.argv, stdin: p.stdin, env: p.env, network_enforcement: p.network_enforcement };
 
   // Make sure the output dir exists, then make the output file path.
   const outDir = p.outputDir;
@@ -630,9 +783,9 @@ async function runTaskRow(
   // would run in the approved directory while the audit row named a
   // different one.
   const started = db.run(
-    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?
+    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, network_enforcement = ?
       WHERE id = ? AND status = 'pending' AND cwd = ?`,
-    [startedAt, outFile, id, validatedCwd],
+    [startedAt, outFile, resolved.network_enforcement, id, validatedCwd],
   );
   if (started.changes === 0) {
     const claimed = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
@@ -647,6 +800,7 @@ async function runTaskRow(
   try {
     handle = spawnDetached({
       argv: resolved.argv,
+      stdin: resolved.stdin,
       cwd: validatedCwd, // use the same path we validated, not the raw input
       outputFile: outFile,
       // Merged when the plan was built, resolver policy last — see
@@ -663,22 +817,70 @@ async function runTaskRow(
         WHERE id = ? AND status = 'running'`,
       [`spawn failed: ${msg}`, -1, Date.now(), id],
     );
-    // Lost the row while we were failing to start it: report what it holds.
-    if (failed.changes === 0) return readSettledRow(db, id, resolved.network_enforcement);
-    return {
-      ok: true,
-      data: { status: "failed", result: `spawn failed: ${msg}`, exit_code: -1, task_id: id, network_enforcement: resolved.network_enforcement },
-    };
+    // Report what the row holds, whoever wrote it — including a cancel
+    // requested meanwhile, which the trigger folds into this write.
+    void failed;
+    return readSettledRow(db, id, resolved.network_enforcement);
   }
-  db.run(`UPDATE tasks SET pid = ?, pid_is_agent = ? WHERE id = ?`, [handle.pid, handle.pidIsAgent ? 1 : 0, id]);
+  // Guarded on `running`: if this launch stalled long enough for another
+  // server to judge the pid-less row dead and settle it, the row is no
+  // longer ours to run — stop the agent we just started rather than let it
+  // work against a closed task, and report the row as it stands.
+  const published = db.run(
+    `UPDATE tasks SET pid = ?, pid_is_agent = ? WHERE id = ? AND status = 'running'`,
+    [handle.pid, handle.pidIsAgent ? 1 : 0, id],
+  );
+  if (published.changes === 0) {
+    void terminateTree(handle.pid, handle.pidIsAgent, { kind: "just_spawned", running: handle.running, taskId: id }).catch(() => {});
+    return readSettledRow(db, id, resolved.network_enforcement);
+  }
 
-  // Step 3: bounded wait. We do NOT kill on timeout — the child keeps
-  // running and `check_task` is the only path to its eventual result.
+  // FR-15: the caller's wait budget starts NOW, at launch. The identity
+  // lookup and any cancel handling below spend from it rather than being
+  // added on top, so no path can stretch a dispatch past its ceiling.
   // Clamped again, not trusted from the caller: `dispatch` already
-  // clamped, but delivery is a second entry point and the FR-15 ceiling
-  // must not depend on which one you came through.
+  // clamped, but delivery is a second entry point and the ceiling must
+  // not depend on which one you came through.
   const waitSeconds = clampWait(p.waitSeconds, p.defaultWaitSeconds, p.maxWaitSeconds);
   const deadline = Date.now() + waitSeconds * 1000;
+
+  // The process's identity for cancel_task: its OS start time, read while
+  // we still know the pid is ours. Awaited (bounded) so a cancel arriving
+  // right after launch can be confirmed; this happens after the spawn, so
+  // a mailbox caller has already seen the row go `running`. If it cannot
+  // be read, cancel reports unconfirmed rather than signal an unverified pid.
+  const pidStartedAt = await Promise.race([
+    processStartTime(handle.pid).catch(() => null),
+    Bun.sleep(Math.max(0, Math.min(5_000, deadline - Date.now()))).then(() => null),
+  ]);
+  // Persisted only if the handle STILL holds the child after the lookup:
+  // had it exited meanwhile, the pid could already belong to a replacement,
+  // and its start time would become this task's "identity".
+  if (pidStartedAt !== null && handle.running()) {
+    db.run(`UPDATE tasks SET pid_started_at = ?, pid_start_token = ? WHERE id = ? AND pid = ?`,
+      [pidStartedAt.at, pidStartedAt.token, id, handle.pid]);
+  }
+
+  // A cancel can land between the row turning `running` and the pid being
+  // recorded just above: it finds no pid, records the request and returns.
+  // Without this check the agent would start anyway and run to completion.
+  // We spawned it a moment ago and still hold it, so its identity is not in
+  // question here.
+  const cancelPending = db.get<{ cancel_requested_at: number | null }>(
+    `SELECT cancel_requested_at FROM tasks WHERE id = ?`, [id],
+  );
+  // Not awaited: stopping a tree can take seconds (SIGTERM, a grace
+  // period, SIGKILL), and that must not come out of the caller's wait
+  // budget. The wait below observes the exit like any other.
+  if (cancelPending?.cancel_requested_at) {
+    void terminateTree(handle.pid, handle.pidIsAgent, { kind: "just_spawned", running: handle.running, taskId: id })
+      .then((stopped) => { if (stopped.confirmed) db.run(`UPDATE tasks SET terminated_at = ? WHERE id = ?`, [Date.now(), id]); })
+      .catch(() => { /* reported unconfirmed via check_task's terminated: false */ });
+  }
+
+  // Step 3: bounded wait, to the deadline fixed at launch. We do NOT kill
+  // on timeout — the child keeps running and `check_task` is the only path
+  // to its eventual result.
 
   const outcome = await waitForExit(handle, deadline);
   if (outcome.kind === "exited" && exitIsAuthoritative(handle, outFile)) {
@@ -707,23 +909,17 @@ async function runTaskRow(
     // reconciliation paths must lose to a deliberate `complete_task` for
     // the same reason they lose to each other — the first writer to reach
     // a terminal state owns the row.
-    const settled = db.run(
+    db.run(
       `UPDATE tasks SET status = ?, result = ?, exit_code = ?, completed_at = ?
         WHERE id = ? AND status = 'running'`,
       [finalStatus, finalResult, exitCode, Date.now(), id],
     );
-    // Someone else settled it first — report THEIR row, exactly as stored.
-    if (settled.changes === 0) return readSettledRow(db, id, resolved.network_enforcement);
-    return {
-      ok: true,
-      data: {
-        status: finalStatus,
-        result: finalResult,
-        exit_code: exitCode,
-        task_id: id,
-        network_enforcement: resolved.network_enforcement,
-      },
-    };
+    // Report the row exactly as stored, whoever wrote it. If someone else
+    // settled it first that is THEIR verdict; and even when our write won,
+    // a cancel requested earlier turned it into a cancellation
+    // (POST_MIGRATION_SQL) — so what we wrote is not necessarily what the
+    // row now holds, and the caller must not be told otherwise.
+    return readSettledRow(db, id, resolved.network_enforcement);
   }
   // Either still running at the timeout boundary, or the process we spawned
   // is gone but was only a launcher and the agent behind it is still working
@@ -980,7 +1176,7 @@ function clampWait(requested: number | null | undefined, def: number, cap: numbe
   return Math.floor(requested);
 }
 
-function waitForExit(handle: ReturnType<typeof spawnDetached>, deadline: number): Promise<
+export function waitForExit(handle: ReturnType<typeof spawnDetached>, deadline: number): Promise<
   | { kind: "exited"; exitCode: number }
   | { kind: "still-running" }
 > {
@@ -993,17 +1189,26 @@ function waitForExit(handle: ReturnType<typeof spawnDetached>, deadline: number)
     };
     // Race: child exits vs deadline.
     handle.exited.then((code) => finish({ kind: "exited", exitCode: code }));
+    // At the deadline, ask the HANDLE, never the pid. A dead pid whose exit
+    // the runtime has not delivered yet used to be reported as exit -1 — a
+    // run that exited 0 recorded as a failure — whenever the budget was
+    // already spent by the time we got here. The handle knows the real code
+    // the moment there is one; until then the run is still running, and the
+    // background reconciliation settles it with the real result.
+    const atDeadline = () => {
+      const code = handle.exitCode();
+      if (code !== null) finish({ kind: "exited", exitCode: code });
+      else if (!handle.running()) finish({ kind: "exited", exitCode: -1 }); // ended by a signal
+      else finish({ kind: "still-running" });
+    };
     const remain = deadline - Date.now();
     if (remain <= 0) {
-      // Deadline already passed before we started waiting.
-      if (isAlive(handle.pid)) finish({ kind: "still-running" });
-      else finish({ kind: "exited", exitCode: -1 });
+      // Deadline already passed before we started waiting — but let an exit
+      // that has already happened be delivered first.
+      queueMicrotask(atDeadline);
       return;
     }
-    setTimeout(() => {
-      if (isAlive(handle.pid)) finish({ kind: "still-running" });
-      else finish({ kind: "exited", exitCode: -1 });
-    }, remain);
+    setTimeout(atDeadline, remain);
   });
 }
 

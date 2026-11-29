@@ -42,16 +42,16 @@ const MAX_TASKS_LISTED = 10;
  * the task without fetching it; short enough that ten of them riding on an
  * unrelated tool result stay a footnote rather than the payload.
  */
-const MAX_DESCRIPTION_CHARS = 300;
+export const MAX_DESCRIPTION_CHARS = 300;
 
 /**
  * One waiting task, described well enough to act on.
  *
- * The id alone was not enough, and that was the whole announcement being
- * useless: an agent could learn that task `9f3c…` existed and even claim
- * it, but nothing in `claim_task` or `check_task` returns the description,
- * so it could not find out what it had just agreed to do. Announcing
- * unactionable work is barely better than announcing nothing.
+ * The id alone was not enough: an agent could learn that task `9f3c…`
+ * existed and even claim it without finding out what it had agreed to do.
+ * This preview is enough to decide; the full text comes back from
+ * `claim_task` and `check_task`, since claiming takes the task out of the
+ * inbox and a clipped preview may have dropped the actual ask.
  */
 export interface InboxTask {
   task_id: string;
