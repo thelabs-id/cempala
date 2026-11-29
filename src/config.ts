@@ -18,6 +18,13 @@ import { assertArgvSafe, type AgentId } from "./tools/agent-args.ts";
 export interface ServerConfig {
   db_path: string;
   output_dir: string;
+  /**
+   * Delete a finished task's capture files (stdout, stderr, the prompt copy)
+   * this many days after it completed. Absent or 0 keeps them forever — the
+   * default, because they are the only full record of what an agent said.
+   * The task row and the audit log are never pruned.
+   */
+  output_retention_days?: number;
 }
 
 export interface TrustConfig {
@@ -119,6 +126,12 @@ export function loadConfig(path: string = DEFAULT_CONFIG_PATH): AppConfig {
     merged.trust.home_root = ensureAbsolute(expandHome(merged.trust.home_root));
   }
   merged.trust.denylist = merged.trust.denylist.map((d) => ensureAbsolute(expandHome(d)));
+  // A retention that is not a whole, non-negative number of days is a typo,
+  // and guessing what it meant would delete files on a guess.
+  const keep = merged.server.output_retention_days;
+  if (keep !== undefined && (typeof keep !== "number" || !Number.isInteger(keep) || keep < 0)) {
+    throw new Error(`cempala config rejected: [server].output_retention_days must be a whole number of days (0 keeps outputs forever); got ${JSON.stringify(keep)}`);
+  }
   merged.source = path;
   return merged;
 }
@@ -200,6 +213,9 @@ export const DEFAULT_CONFIG_TEMPLATE = `# cempala — default configuration
 [server]
 db_path = "~/.cempala/cempala.db"
 output_dir = "~/.cempala/outputs"
+# Delete finished tasks' captured output after this many days. 0 (the
+# default) keeps it forever. Task rows and the audit log are never pruned.
+# output_retention_days = 30
 
 [trust]
 # \`home_root\` is intentionally absent. When this key is missing, the

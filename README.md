@@ -302,6 +302,7 @@ If you want Antigravity dispatches to run shell commands, add an allow-rule unde
 [server]
 db_path = "~/.cempala/cempala.db"
 output_dir = "~/.cempala/outputs"
+# output_retention_days = 30   # delete finished tasks' captured output after N days; 0/absent keeps it forever
 
 [trust]
 # home_root defaults to os.homedir() when omitted
@@ -335,6 +336,8 @@ exec_command = ["opencode", "run"]
 ```
 
 All paths may use `~/`; `config.ts` expands them against `os.homedir()` on read. The file's denylist arrays are starting points. The compile-time baseline is unioned on top and cannot be weakened by trimming.
+
+**Output files stay bounded in what Cempala reads, and optionally in what it keeps.** Each run's stdout, stderr and prompt are captured under `output_dir`. Cempala only ever reads the tail of a capture (the last 8 MiB of stdout, 64 KiB of stderr), since every agent puts its verdict at the end. A result returned to the caller is capped at 256 Ki characters, with a note pointing at `output_file` when it was cut. Captures are kept forever by default, because they're the only full record of what an agent said. Set `output_retention_days` to have the reaper delete those of tasks that finished more than that many days ago, a batch at a time and only inside `output_dir`. Task rows keep their results, and the audit log is never pruned.
 
 For safety, `sandbox_args` and `permission_args` are accepted only for backward-compatible configuration parsing; dispatch ignores their values and always applies Cempala's fixed per-agent sandbox and permission baseline. `exec_command` is the configurable command prefix; OpenCode's optional `model` is the only additional dispatch setting.
 

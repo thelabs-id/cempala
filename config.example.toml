@@ -12,6 +12,10 @@
 [server]
 db_path = "~/.cempala/cempala.db"
 output_dir = "~/.cempala/outputs"
+# Delete finished tasks' captured output (stdout, stderr, prompt copy) after
+# this many days. 0 — the default — keeps it forever. Task rows and the audit
+# log are never pruned.
+# output_retention_days = 30
 
 [trust]
 # `home_root` is deliberately omitted. When absent, cempala calls os.homedir()

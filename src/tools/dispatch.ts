@@ -26,7 +26,7 @@
 //          task_id, network_enforcement}. The process keeps running; only
 //          `check_task` can retrieve its eventual result.
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
@@ -36,7 +36,7 @@ import { canonicalize } from "../security/paths.ts";
 import { ensureAbsolute, expandHome } from "../platform/paths.ts";
 import { resolveAgentArgv, type AgentId, type NetworkEnforcement } from "./agent-args.ts";
 import { AGENT_IDS } from "../config.ts";
-import { parseAgentOutput, reconcileOutcome } from "./agent-output.ts";
+import { parseAgentOutput, reconcileOutcome, readCaptureTail, OUTPUT_READ_LIMIT_BYTES, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./task-liveness.ts";
 import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processStartTime, terminateTree, TASK_ID_ENV } from "../platform/spawn.ts";
 import type { Result } from "./send-message.ts";
@@ -1212,12 +1212,9 @@ export function waitForExit(handle: ReturnType<typeof spawnDetached>, deadline: 
   });
 }
 
+/** Bounded: stdout by its tail, stderr by a much smaller one (see agent-output.ts). */
 function readOutputFile(path: string): string {
-  try {
-    return readFileSync(path, "utf-8");
-  } catch {
-    return "";
-  }
+  return readCaptureTail(path, path.endsWith(".err") ? STDERR_READ_LIMIT_BYTES : OUTPUT_READ_LIMIT_BYTES);
 }
 
 // ensureAgent is imported from send-message.ts.

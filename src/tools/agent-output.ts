@@ -1,3 +1,4 @@
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 // src/tools/agent-output.ts
 //
 // The single parser for a spawned agent's captured stdout. `dispatch` (both
@@ -227,20 +228,72 @@ export interface ReconciledOutcome {
  * `readStderr` is a thunk so the file is touched only when needed, and so
  * this module stays free of filesystem access.
  */
+/**
+ * How much of a capture is ever read. Polling reads a running task's output
+ * on every check_task and every sweep, and an agent that streams a large
+ * transcript made each read cost the whole file. Every CLI cempala drives
+ * puts its verdict at the END (Claude's single JSON result, the final JSONL
+ * events of Codex and OpenCode), so the tail is the part that decides.
+ */
+export const OUTPUT_READ_LIMIT_BYTES = 8 * 1024 * 1024;
+/** stderr is only ever an explanation; its last lines are the useful ones. */
+export const STDERR_READ_LIMIT_BYTES = 64 * 1024;
+/**
+ * The most result text returned to a caller or stored on the row. The full
+ * output stays in `output_file`; a result that size in a tool reply would
+ * swamp the calling agent's context for no gain.
+ */
+export const RESULT_INLINE_LIMIT_CHARS = 256 * 1024;
+
+/**
+ * Read at most the last `maxBytes` of a capture file, starting at a line
+ * boundary so a JSONL event is never handed over half-cut. Missing or
+ * unreadable files read as "". The ONE way capture files are read — every
+ * settle path, the liveness check and the reaper go through it.
+ */
+export function readCaptureTail(path: string | null | undefined, maxBytes: number = OUTPUT_READ_LIMIT_BYTES): string {
+  if (!path) return "";
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const size = fstatSync(fd).size;
+    if (size <= maxBytes) return readFileSync(fd, "utf-8");
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, size - maxBytes);
+    const text = buf.subarray(0, n).toString("utf-8");
+    const firstBreak = text.indexOf("\n");
+    return firstBreak === -1 ? text : text.slice(firstBreak + 1);
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
+/** Cap result text for inline use, saying so — never a silent cut. */
+export function boundResultText(text: string): string {
+  if (text.length <= RESULT_INLINE_LIMIT_CHARS) return text;
+  const omitted = text.length - RESULT_INLINE_LIMIT_CHARS;
+  return `${text.slice(0, RESULT_INLINE_LIMIT_CHARS)}\n\n… [truncated: ${omitted} more characters; the full output is in output_file]`;
+}
+
 export function reconcileOutcome(opts: {
   resultText: string;
   /** The exit code as judged so far (OS status reconciled with the output). */
   exitCode: number;
   readStderr: () => string;
 }): ReconciledOutcome {
-  const { resultText, exitCode } = opts;
+  // Bounded here, in the one rule every settle path shares, so no path can
+  // store or return an unbounded result.
+  const resultText = boundResultText(opts.resultText);
+  const { exitCode } = opts;
   const ok = exitCode === 0;
 
   // A successful run that actually said something needs nothing from stderr,
   // and must not have progress chatter glued onto its answer.
   if (ok && resultText.trim()) return { resultText, exitCode, ok: true };
 
-  const errText = opts.readStderr().trim();
+  const errText = boundResultText(opts.readStderr().trim());
 
   // Rule 2: an explicit "I produced no output" outranks the zero exit.
   if (ok && !resultText.trim() && isSilentNoOp(errText)) {

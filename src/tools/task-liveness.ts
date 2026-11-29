@@ -37,9 +37,8 @@
 // module exists to prevent.
 
 import { statSync } from "node:fs";
-import { readFileSync } from "node:fs";
 import { isAlive } from "../platform/spawn.ts";
-import { parseAgentOutput, looksLikeAgentStream } from "./agent-output.ts";
+import { parseAgentOutput, looksLikeAgentStream, readCaptureTail } from "./agent-output.ts";
 
 /**
  * How long after its last observable activity a run with no verdict is still
@@ -154,13 +153,8 @@ export function assessTask(opts: AssessOptions): TaskLiveness {
 }
 
 function readOutput(file: string | null): string | null {
-  if (!file) return null;
-  try {
-    const t = readFileSync(file, "utf-8");
-    return t.trim() ? t : null;
-  } catch {
-    return null;
-  }
+  const t = readCaptureTail(file);
+  return t.trim() ? t : null;
 }
 
 /**
