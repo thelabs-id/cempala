@@ -60,6 +60,14 @@ describe("cancel_task", () => {
     if (!d.ok || d.data.status !== "running") throw new Error(JSON.stringify(d));
     const pid = env.db.get<{ pid: number }>(`SELECT pid FROM tasks WHERE id = ?`, [d.data.task_id])!.pid;
     expect(isAlive(pid)).toBe(true);
+    // The process identity is recorded in the background after launch (a
+    // PowerShell call on Windows, slow on CI runners). Until it lands a
+    // cancel is — correctly — unconfirmed; this test is about the confirmed
+    // path, so wait for it the way a later caller would find it.
+    const token = () => env.db.get<{ t: string | null }>(
+      `SELECT pid_start_token AS t FROM tasks WHERE id = ?`, [d.data.task_id])?.t ?? null;
+    for (let i = 0; i < 150 && token() === null; i++) await Bun.sleep(100);
+    expect(token()).not.toBeNull();
 
     const r = await cancelTask(env.db, { task_id: d.data.task_id, agent_id: "claude" });
     if (!r.ok) throw new Error(JSON.stringify(r));
