@@ -233,7 +233,12 @@ export function pruneWorktrees(
       skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
       continue;
     }
-    finishWorktreeRemoval(db, w.path, Date.now());
+    if (!finishWorktreeRemoval(db, w.path, Date.now())) {
+      // Still on disk after git said it removed it: release, look again later.
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
+      continue;
+    }
     skippedWorktrees.delete(w.path);
     removed++;
   }

@@ -67,8 +67,11 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
   if (claim === "claimed") {
     // Gone (or gone with its unmerged branch kept): record it. Still there
     // (refused, or git failed): release the claim.
-    if (r.ok || r.code === "unmerged_branch") finishWorktreeRemoval(db, row.worktree_path, Date.now());
-    else releaseWorktreeClaim(db, row.worktree_path, at);
+    const confirmed = (r.ok || r.code === "unmerged_branch") && finishWorktreeRemoval(db, row.worktree_path, Date.now());
+    if (!confirmed) releaseWorktreeClaim(db, row.worktree_path, at);
+    if ((r.ok || r.code === "unmerged_branch") && !confirmed) {
+      return { ok: false, error: `git reported ${row.worktree_path} removed, but it is still on disk; nothing was recorded — try again`, code: "git_failed" };
+    }
   }
   if (!r.ok) return { ok: false, error: r.error, code: r.code };
   return {

@@ -15,7 +15,7 @@ import { describe, test, expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
+import { withEnv, CAN_SYMLINK, outsideHomeDir } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { dispatch, requestedPath, worktreesDir } from "../../src/tools/dispatch.ts";
 import { createTask } from "../../src/tools/create-task.ts";
@@ -347,5 +347,36 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
       expect(listed).not.toContain(basename(a.path));
       expect(listed).toContain(basename(b.path));
     } finally { cleanup(); }
+  }));
+});
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 4", () => {
+  test("a directory recreated by hand where the worktree was is not the worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "recreat0-task");
+      git(repo, "worktree", "remove", "--force", wt.path);
+      mkdirSync(wt.path);
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "recreat0-task", worktree: { ...wt, runCwd: wt.path } });
+      expect(!r.ok && r.code).toBe("worktree_escape");
+      expect(existsSync(join(wt.path, "agent-was-here.txt"))).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test("worktrees are not made at all where the trust boundary would refuse them", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const outside = outsideHomeDir("cempala-wt-db-");
+    try {
+      const far = { ...cfg, server: { ...cfg.server, db_path: join(outside, "cempala.db") } };
+      const r = await dispatch(env.db, far, { target_agent: "codex", prompt: "work", cwd: repo, isolation: "worktree" });
+      expect(!r.ok && r.code).toBe("worktree_failed");
+      if (!r.ok) expect(r.error).toContain("approve_path");
+      expect(existsSync(join(outside, "worktrees"))).toBe(false);
+      expect(git(repo, "branch", "--list", "cempala/*")).toBe("");
+    } finally {
+      cleanup();
+      try { rmSync(outside, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
   }));
 });

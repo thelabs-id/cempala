@@ -167,6 +167,17 @@ export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskI
   // otherwise copy tracked files from denylisted directories into a
   // worktree that is not denylisted, and an approval of one subdirectory
   // outside the home would copy its unapproved siblings.
+  // Where the worktree would go must itself be allowed: with a db_path
+  // outside the trust boundary, the run would otherwise only be refused
+  // (needs_approval) after the worktree exists, naming a path that is not
+  // the one needing approval.
+  const dest = classifyForRecord(db, cfg, canonicalize(worktreesDir(cfg)));
+  if (dest.kind !== "allowed") {
+    return {
+      kind: "failed",
+      error: `worktrees are made in ${worktreesDir(cfg)}, which is not allowed by the trust boundary (${dest.kind === "rejected" ? dest.error : dest.reason}); approve it with approve_path, or keep [server].db_path inside the home directory`,
+    };
+  }
   const found = repoRoot(originCwd);
   if (!found.ok) return { kind: "failed", error: found.error };
   const rootVerdict = classifyForRecord(db, cfg, canonicalize(found.root));
@@ -418,7 +429,7 @@ export async function dispatch(
     }
     // The root itself must still be cempala's own worktree directory, not a
     // link to somewhere else; then the run directory must resolve inside it.
-    if (!isOwnWorktree(worktree.path, worktreesDir(cfg), canonicalize, isInside)
+    if (!isOwnWorktree(worktree.path, worktree.repo, worktreesDir(cfg), canonicalize, isInside)
       || !isInside(validatedCwd, canonicalize(worktree.path))) {
       return {
         ok: false,

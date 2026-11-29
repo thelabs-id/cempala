@@ -204,11 +204,23 @@ export function finishWorktreeRemoval(db: DB, path: string, at: number): boolean
  * caller's checkout, every path "inside the worktree" would resolve there
  * too, and a containment check relative to the root would pass.
  */
-export function isOwnWorktree(path: string, worktreesRoot: string, canon: (p: string) => string, inside: (p: string, r: string) => boolean): boolean {
+export function isOwnWorktree(
+  path: string, repo: string, worktreesRoot: string,
+  canon: (p: string) => string, inside: (p: string, r: string) => boolean,
+): boolean {
   try {
     if (lstatSync(path).isSymbolicLink()) return false;
   } catch { return false; }
-  return inside(canon(path), canon(worktreesRoot));
+  if (!inside(canon(path), canon(worktreesRoot))) return false;
+  // And it must still BE that worktree: a directory deleted by hand and
+  // recreated at the same path passes every check above. Git is asked: the
+  // directory is the top of a working tree, and its repository is the one
+  // recorded when the worktree was made.
+  const top = git(["-C", path, "rev-parse", "--show-toplevel"]);
+  const common = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const repoCommon = git(["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (top.code !== 0 || common.code !== 0 || repoCommon.code !== 0) return false;
+  return canon(top.out) === canon(path) && canon(common.out) === canon(repoCommon.out);
 }
 
 /** Whether the worktree is removed, or a live removal claim is on it. */
