@@ -845,21 +845,21 @@ async function runTaskRow(
   const deadline = Date.now() + waitSeconds * 1000;
 
   // The process's identity for cancel_task: its OS start time, read while
-  // we still know the pid is ours. Awaited (bounded) so a cancel arriving
-  // right after launch can be confirmed; this happens after the spawn, so
-  // a mailbox caller has already seen the row go `running`. If it cannot
-  // be read, cancel reports unconfirmed rather than signal an unverified pid.
-  const pidStartedAt = await Promise.race([
-    processStartTime(handle.pid).catch(() => null),
-    Bun.sleep(Math.max(0, Math.min(5_000, deadline - Date.now()))).then(() => null),
-  ]);
-  // Persisted only if the handle STILL holds the child after the lookup:
-  // had it exited meanwhile, the pid could already belong to a replacement,
-  // and its start time would become this task's "identity".
-  if (pidStartedAt !== null && handle.running()) {
-    db.run(`UPDATE tasks SET pid_started_at = ?, pid_start_token = ? WHERE id = ? AND pid = ?`,
-      [pidStartedAt.at, pidStartedAt.token, id, handle.pid]);
-  }
+  // we still hold the child. In the BACKGROUND, decoupled from the wait:
+  // on Windows it costs a PowerShell launch, which on a slow machine can
+  // outlast a short wait budget — and a lookup capped by that budget meant
+  // the identity was simply never recorded, so every later cancel was
+  // (correctly) refused. A cancel that arrives before it lands is reported
+  // unconfirmed rather than signal an unverified pid.
+  void processStartTime(handle.pid).then((pidStartedAt) => {
+    // Persisted only if the handle STILL holds the child after the lookup:
+    // had it exited meanwhile, the pid could already belong to a
+    // replacement, and its start time would become this task's "identity".
+    if (pidStartedAt !== null && handle.running()) {
+      db.run(`UPDATE tasks SET pid_started_at = ?, pid_start_token = ? WHERE id = ? AND pid = ?`,
+        [pidStartedAt.at, pidStartedAt.token, id, handle.pid]);
+    }
+  }).catch(() => { /* identity stays unrecorded; cancel reports unconfirmed */ });
 
   // A cancel can land between the row turning `running` and the pid being
   // recorded just above: it finds no pid, records the request and returns.
