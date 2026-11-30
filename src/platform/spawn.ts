@@ -621,6 +621,23 @@ async function macEnvironments(pidArg: string | null): Promise<Map<number, strin
 }
 
 /**
+ * Whether the run started as `pid` may still be going — WITHOUT signalling
+ * anything. On POSIX the child was the leader of its own process group, and
+ * a leader that exited can leave a background child working in the group:
+ * that counts. On Windows it is the process itself (a live tree under a dead
+ * root cannot be enumerated there; callers add their own evidence).
+ * Unreadable membership counts as running — the conservative answer.
+ */
+export async function runMayBeGoing(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform === "win32") return isAlive(pid);
+  if (isAlive(pid) && !(await isZombie(pid))) return true;
+  // Only ESRCH proves the group is gone; EPERM means it exists.
+  try { process.kill(-pid, 0); } catch (err) { if ((err as { code?: string }).code === "ESRCH") return false; }
+  return groupHasRunningMember(pid);
+}
+
+/**
  * Whether process group `pgid` has a member that has not exited (zombies
  * excluded). When membership cannot be read at all, assume it does — the
  * conservative answer, which reports a tree as not yet confirmed gone.

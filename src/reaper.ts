@@ -16,7 +16,7 @@
 // sweep only ran inside check_task, AC-6 would pass even with no reaper
 // at all (FR-7 reconciles that one task on its own).
 
-import { rmSync } from "node:fs";
+import { rmSync, statSync } from "node:fs";
 import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
@@ -155,6 +155,10 @@ export function pruneOutputs(
   );
   let pruned = 0;
   for (const r of rows) {
+    // A capture still being written belongs to a run that is not over — an
+    // agent that outlived its launcher, or settled early and kept going —
+    // and is the evidence liveness checks read. Left for a later pass.
+    if (writtenRecently([r.output_file, `${r.output_file}.err`], now)) continue;
     if (isInside(r.output_file, opts.outputDir)) {
       for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {
         try { rmSync(f, { force: true }); } catch { /* still open on Windows: next pass */ }
@@ -166,6 +170,12 @@ export function pruneOutputs(
     pruned++;
   }
   return pruned;
+}
+
+function writtenRecently(files: string[], now: number): boolean {
+  return files.some((f) => {
+    try { return statSync(f).mtimeMs >= now - ACTIVITY_GRACE_MS; } catch { return false; }
+  });
 }
 
 /** Most worktrees one pass touches with git; the rest wait for the next. */

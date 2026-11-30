@@ -20,9 +20,9 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { ACTIVITY_GRACE_MS } from "./task-liveness.ts";
 import type { DB } from "../db/client.ts";
-import { canonicalize } from "../security/paths.ts";
+import { canonicalize, isInside } from "../security/paths.ts";
 import { basename, dirname, join, resolve } from "node:path";
-import { isAlive, processStartTime, resolveExecutable } from "../platform/spawn.ts";
+import { processStartTime, resolveExecutable, runMayBeGoing } from "../platform/spawn.ts";
 
 export interface Worktree {
   /** The worktree's root directory. */
@@ -308,6 +308,29 @@ export function isOwnWorktree(
   return canon(top.out) === canon(path) && canon(common.out) === canon(repoCommon.out) && sameWorktree(path, gitDir);
 }
 
+/**
+ * Why a task's recorded worktree can no longer be worked in, or null. For
+ * paths that do not know the config (claim_task): the worktree must still
+ * exist, be a real directory, still be the one cempala made (identity), be
+ * neither removed nor being removed, and hold the run directory.
+ */
+export function worktreeUnusable(
+  db: DB, row: { worktree_path: string; worktree_gitdir: string | null; cwd: string },
+): { code: "worktree_removed" | "worktree_escape"; error: string } | null {
+  const path = row.worktree_path;
+  if (worktreeRemovalClaimed(db, path) || !existsSync(path)) {
+    return { code: "worktree_removed", error: `the task's worktree ${path} has been removed` };
+  }
+  let link = true;
+  try { link = lstatSync(path).isSymbolicLink(); } catch { /* treated as a link: unusable */ }
+  // Containment through the one comparator (security/paths.ts), never a
+  // hand-rolled prefix test.
+  if (link || !sameWorktree(path, row.worktree_gitdir) || !isInside(canonicalize(row.cwd), canonicalize(path))) {
+    return { code: "worktree_escape", error: `${path} is no longer the worktree cempala made for this task, or ${row.cwd} is not inside it` };
+  }
+  return null;
+}
+
 /** Whether the worktree is removed, or a live removal claim is on it. */
 export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.now()): boolean {
   return db.get(
@@ -330,7 +353,10 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
             pid_is_agent AS agent, output_file AS out
        FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
   for (const r of rows) {
-    if (!isAlive(r.pid)) {
+    // The recorded process, or (POSIX) anything still running in its
+    // process group: an agent that exited after starting a background job
+    // leaves that job working in the worktree.
+    if (!(await runMayBeGoing(r.pid))) {
       // A dead LAUNCHER proves nothing: on Windows the recorded pid can be an
       // npm .cmd shim the agent outlives. The same evidence task liveness
       // uses (tools/task-liveness.ts) then decides — output still being

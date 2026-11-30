@@ -5,7 +5,7 @@
 // output retention — opt-in — deletes only what it owns.
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withEnv } from "./_helpers.ts";
@@ -88,10 +88,16 @@ describe("output retention (opt-in)", () => {
   const DAY = 24 * 60 * 60 * 1000;
   const NOW = 100 * DAY;
 
-  function capture(name: string): string {
+  /**
+   * A capture last written `age` before NOW. Retention never deletes a
+   * capture still being written, so the files carry an mtime on the same
+   * clock as NOW, not the real one.
+   */
+  function capture(name: string, age: number = 40 * DAY): string {
     const f = join(dir, "outputs", name);
     mkdirSync(join(dir, "outputs"), { recursive: true });
-    for (const suffix of ["", ".err", ".in"]) writeFileSync(f + suffix, "data");
+    const at = new Date(NOW - age);
+    for (const suffix of ["", ".err", ".in"]) { writeFileSync(f + suffix, "data"); utimesSync(f + suffix, at, at); }
     return f;
   }
 

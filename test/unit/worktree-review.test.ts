@@ -23,7 +23,8 @@ import { removeTaskWorktree } from "../../src/tools/remove-worktree.ts";
 import { claimWorktreeRemoval, createWorktree, finishWorktreeRemoval, REMOVAL_CLAIM_STALE_MS } from "../../src/tools/worktree.ts";
 import { continueTask } from "../../src/tools/continue-task.ts";
 import { requestFingerprint } from "../../src/tools/request-key.ts";
-import { pruneWorktrees } from "../../src/reaper.ts";
+import { pruneOutputs, pruneWorktrees } from "../../src/reaper.ts";
+import { claimTask } from "../../src/tools/claim-task.ts";
 import { canonicalize } from "../../src/security/paths.ts";
 import { processStartTime, resolveExecutable } from "../../src/platform/spawn.ts";
 
@@ -592,6 +593,67 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 8", () => {
       env.db.run(`UPDATE tasks SET pid_is_agent = 1 WHERE id = 'orphan00-task'`);
       const gone = await removeTaskWorktree(env.db, { task_id: "orphan00-task", force: true });
       if (!gone.ok) throw new Error(JSON.stringify(gone));
+    } finally { cleanup(); }
+  }));
+});
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 9", () => {
+  test.skipIf(process.platform === "win32")("POSIX: a background child left in the run's process group keeps the worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    let leader = 0;
+    try {
+      const wt = recorded(env, cfg, repo, "pgroup00-task", Date.now());
+      // A group leader that starts a background job and exits at once.
+      const p = Bun.spawn({ cmd: ["sh", "-c", "sleep 30 & exit 0"], detached: true, stdout: "ignore", stderr: "ignore" });
+      leader = p.pid;
+      await p.exited;
+      env.db.run(`UPDATE tasks SET pid = ?, pid_is_agent = 1 WHERE id = 'pgroup00-task'`, [leader]);
+      const r = await removeTaskWorktree(env.db, { task_id: "pgroup00-task", force: true });
+      expect(!r.ok && r.code).toBe("process_running");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally {
+      try { if (leader) process.kill(-leader, "SIGKILL"); } catch { /* gone */ }
+      cleanup();
+    }
+  }));
+
+  test("output retention leaves a capture that is still being written", withEnv(async (env) => {
+    const { cfg, cleanup } = setup(env.cfg);
+    try {
+      const outDir = cfg.server.output_dir;
+      mkdirSync(outDir, { recursive: true });
+      const out = join(outDir, "live.log");
+      writeFileSync(out, "still writing\n");
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file) VALUES ('livecap', 'w', '/w', 'completed', 'dispatch', 0, 1, ?)`, [out]);
+      expect(pruneOutputs(env.db, { outputDir: outDir, retentionDays: 1 })).toBe(0);
+      expect(existsSync(out)).toBe(true);
+      expect(env.db.get<{ f: string | null }>(`SELECT output_file AS f FROM tasks WHERE id = 'livecap'`)?.f).toBe(out);
+    } finally { cleanup(); }
+  }));
+
+  test("a queued isolated task whose worktree is gone or replaced cannot be claimed", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const mk = () => {
+        const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
+        if (!r.ok || r.data.status !== "pending" || !r.data.worktree) throw new Error(JSON.stringify(r));
+        return r.data;
+      };
+      const gone = mk();
+      git(repo, "worktree", "remove", "--force", gone.worktree!.path);
+      const c1 = claimTask(env.db, { task_id: gone.task_id, agent_id: "someone" });
+      expect(!c1.ok && c1.code).toBe("worktree_removed");
+
+      const replaced = mk();
+      git(repo, "worktree", "remove", "--force", replaced.worktree!.path);
+      git(repo, "worktree", "add", "-q", "-b", "impostor", replaced.worktree!.path);
+      const c2 = claimTask(env.db, { task_id: replaced.task_id, agent_id: "someone" });
+      expect(!c2.ok && c2.code).toBe("worktree_escape");
+      expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE status = 'claimed'`)?.n).toBe(0);
+
+      const fine = mk();
+      const c3 = claimTask(env.db, { task_id: fine.task_id, agent_id: "someone" });
+      if (!c3.ok) throw new Error(JSON.stringify(c3));
     } finally { cleanup(); }
   }));
 });
