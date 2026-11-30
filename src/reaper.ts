@@ -21,7 +21,7 @@ import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
-import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval } from "./tools/worktree.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeLiveProcess } from "./tools/worktree.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
@@ -187,11 +187,11 @@ const SKIP_RETRY_MS = 6 * 60 * 60 * 1000;
  * touched — `worktree_path` comes from the database and is not trusted to
  * point anywhere else. Returns the number of worktrees marked removed.
  */
-export function pruneWorktrees(
+export async function pruneWorktrees(
   db: DB,
   opts: { worktreesDir: string; retentionDays: number | undefined },
   now: number = Date.now(),
-): number {
+): Promise<number> {
   const days = opts.retentionDays ?? 0;
   if (days <= 0) return 0;
   const cutoff = now - days * 24 * 60 * 60 * 1000;
@@ -225,6 +225,13 @@ export function pruneWorktrees(
     const at = Date.now();
     if (claimWorktreeRemoval(db, w.path, at, { idleBefore: cutoff }) !== "claimed") continue;
     touched++;
+    // A settled task's agent can still be running there (it called
+    // complete_task and kept going). Never remove under a live process.
+    if (await worktreeLiveProcess(db, w.path, now)) {
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
+      continue;
+    }
     const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false, gitDir: w.gitdir });
     if (!out.ok) {
       // Dirty, unreferenced commits, or git refused: someone's work, or

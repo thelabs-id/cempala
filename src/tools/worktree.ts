@@ -20,8 +20,8 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { DB } from "../db/client.ts";
 import { canonicalize } from "../security/paths.ts";
-import { basename, dirname, join } from "node:path";
-import { isAlive, resolveExecutable } from "../platform/spawn.ts";
+import { basename, dirname, join, resolve } from "node:path";
+import { isAlive, processStartTime, resolveExecutable } from "../platform/spawn.ts";
 
 export interface Worktree {
   /** The worktree's root directory. */
@@ -93,7 +93,10 @@ function sameWorktree(path: string, gitDir: string | null | undefined): boolean 
   try {
     const dotGit = readFileSync(join(path, ".git"), "utf-8").trim();
     if (!dotGit.startsWith("gitdir:")) return false;
-    return canonicalize(dotGit.slice("gitdir:".length).trim()) === canonicalize(gitDir);
+    // Resolved against the file's own directory: with worktree.useRelativePaths
+    // git writes this link relative, and resolving it against the server's
+    // working directory would compare nonsense.
+    return canonicalize(resolve(path, dotGit.slice("gitdir:".length).trim())) === canonicalize(gitDir);
   } catch { return false; }
 }
 
@@ -107,7 +110,8 @@ const OWNER_MARKER = "cempala-owner";
 function registeredPathOf(gitDir: string): string | null {
   if (!existsSync(join(gitDir, OWNER_MARKER))) return null;
   try {
-    return dirname(readFileSync(join(gitDir, "gitdir"), "utf-8").trim());
+    // Relative (worktree.useRelativePaths) resolves against the admin dir.
+    return dirname(resolve(gitDir, readFileSync(join(gitDir, "gitdir"), "utf-8").trim()));
   } catch { return null; }
 }
 
@@ -162,7 +166,7 @@ export function discardWorktree(wt: Worktree): void {
 
 export type RemoveOutcome =
   | { ok: true; removed: true; branch_deleted: boolean; detail: string }
-  | { ok: false; error: string; code: "dirty_worktree" | "unreferenced_commits" | "not_this_worktree" | "unmerged_branch" | "git_failed" };
+  | { ok: false; error: string; code: "dirty_worktree" | "ignored_files" | "unreferenced_commits" | "not_this_worktree" | "unmerged_branch" | "git_failed" };
 
 /**
  * For a worktree whose directory is gone: whether its surviving registration
@@ -319,11 +323,25 @@ export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.
  * Only recent rows are asked: an old pid has likely been reused, and
  * would block removal for no reason.
  */
-export function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): { id: string; pid: number } | undefined {
-  const rows = db.all<{ id: string; pid: number }>(
-    `SELECT id, pid FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL AND coalesce(completed_at, started_at, created_at) >= ?`,
-    [path, now - 60 * 60 * 1000]);
-  return rows.find((r) => isAlive(r.pid));
+export async function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): Promise<{ id: string; pid: number } | undefined> {
+  const rows = db.all<{ id: string; pid: number; token: string | null; at: number }>(
+    `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at
+       FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
+  for (const r of rows) {
+    if (!isAlive(r.pid)) continue;
+    if (r.token) {
+      // Identity recorded at launch: the same process only if it started at
+      // the same moment. A pid now belonging to something else is no reason
+      // to keep the worktree; one whose start cannot be read is, to be safe.
+      const now = await processStartTime(r.pid);
+      if (now === null || now.token === r.token) return { id: r.id, pid: r.pid };
+      continue;
+    }
+    // No identity recorded: trusted only while recent, since an old pid has
+    // likely been reused and would otherwise block removal for good.
+    if (r.at >= now - 60 * 60 * 1000) return { id: r.id, pid: r.pid };
+  }
+  return undefined;
 }
 
 /** Whether any task in this worktree is still active. */
@@ -356,9 +374,25 @@ export function removeWorktree(
       return { ok: false, error: `${path} is no longer the worktree this task ran in (a different worktree is there now); not touched`, code: "not_this_worktree" };
     }
     if (!opts.force) {
-      const status = git(["-C", path, "status", "--porcelain"]);
-      if (status.code === 0 && status.out.length > 0) {
+      // --ignored: `git worktree remove` deletes ignored files without a
+      // word, and an ignored file (a .env, a build output nobody committed)
+      // can be the only copy of something. They are reported apart from
+      // uncommitted changes, since they are usually regenerable.
+      const status = git(["-C", path, "status", "--porcelain", "--ignored"]);
+      if (status.code !== 0) {
+        return { ok: false, error: `could not read the worktree's status: ${status.err}`, code: "git_failed" };
+      }
+      const lines = status.out.split(/\r?\n/).filter(Boolean);
+      if (lines.some((l) => !l.startsWith("!!"))) {
         return { ok: false, error: `the worktree at ${path} has uncommitted changes; commit them, or pass force: true to discard them`, code: "dirty_worktree" };
+      }
+      if (lines.length > 0) {
+        const some = lines.slice(0, 3).map((l) => l.slice(3)).join(", ");
+        return {
+          ok: false,
+          error: `the worktree at ${path} holds ${lines.length} ignored file(s) or folder(s) that removal would delete (${some}${lines.length > 3 ? ", …" : ""}); pass force: true if they can go`,
+          code: "ignored_files",
+        };
       }
       const lost = unreferencedHead(path);
       if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };

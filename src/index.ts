@@ -557,9 +557,9 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   // than on every call.
   if (cfg.server.worktree_retention_days && Date.now() - lastWorktreePrune > 10 * 60 * 1000) {
     lastWorktreePrune = Date.now();
-    try {
-      pruneWorktrees(db, { worktreesDir: worktreesDir(cfg), retentionDays: cfg.server.worktree_retention_days });
-    } catch { /* housekeeping, as above */ }
+    // Not awaited: housekeeping never delays the call it rides on.
+    pruneWorktrees(db, { worktreesDir: worktreesDir(cfg), retentionDays: cfg.server.worktree_retention_days })
+      .catch(() => { /* housekeeping, as above */ });
   }
   appendAudit(db, {
     tool: name,

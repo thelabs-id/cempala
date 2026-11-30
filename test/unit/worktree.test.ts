@@ -76,7 +76,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation", () => {
       const wt = r.data.worktree!;
 
       // The agent left an uncommitted file: refused without force.
-      const dirty = removeTaskWorktree(env.db, { task_id: r.data.task_id });
+      const dirty = await removeTaskWorktree(env.db, { task_id: r.data.task_id });
       expect(dirty.ok).toBe(false);
       if (!dirty.ok) expect(dirty.code).toBe("dirty_worktree");
       expect(existsSync(wt.path)).toBe(true);
@@ -84,7 +84,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation", () => {
       // Commit it on the worktree's branch: unmerged work now lives there.
       git(wt.path, "add", "-A");
       git(wt.path, "commit", "-q", "-m", "agent work");
-      const unmerged = removeTaskWorktree(env.db, { task_id: r.data.task_id, delete_branch: true });
+      const unmerged = await removeTaskWorktree(env.db, { task_id: r.data.task_id, delete_branch: true });
       expect(unmerged.ok).toBe(false);
       if (!unmerged.ok) expect(unmerged.code).toBe("unmerged_branch");
       // The worktree went (it was clean), the unmerged branch stayed.
@@ -93,7 +93,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation", () => {
 
       // Once merged, the safe delete is allowed.
       git(repo, "merge", "-q", "--no-edit", wt.branch);
-      const merged = removeTaskWorktree(env.db, { task_id: r.data.task_id, delete_branch: true });
+      const merged = await removeTaskWorktree(env.db, { task_id: r.data.task_id, delete_branch: true });
       if (!merged.ok) throw new Error(JSON.stringify(merged));
       expect(merged.data.branch_deleted).toBe(true);
       expect(git(repo, "branch", "--list", wt.branch)).toBe("");
@@ -126,10 +126,10 @@ describe.skipIf(!HAS_GIT)("worktree isolation", () => {
   test("an active task's worktree is not removed; a task without one says so", withEnv(async (env) => {
     env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, worktree_path, worktree_branch) VALUES ('busy', 'w', '/w', 'running', 'dispatch', 0, '/tmp/wt', 'cempala/x')`);
     env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at) VALUES ('plain', 'w', '/w', 'completed', 'dispatch', 0)`);
-    const busy = removeTaskWorktree(env.db, { task_id: "busy" });
+    const busy = await removeTaskWorktree(env.db, { task_id: "busy" });
     expect(busy.ok).toBe(false);
     if (!busy.ok) expect(busy.code).toBe("invalid_state");
-    const none = removeTaskWorktree(env.db, { task_id: "plain" });
+    const none = await removeTaskWorktree(env.db, { task_id: "plain" });
     expect(none.ok).toBe(false);
     if (!none.ok) expect(none.code).toBe("no_worktree");
   }));

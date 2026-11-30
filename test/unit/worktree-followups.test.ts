@@ -66,7 +66,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
       const row = env.db.get<{ worktree_path: string }>(`SELECT worktree_path FROM tasks WHERE id = ?`, [r.data.task_id]);
       expect(row?.worktree_path).toBe(wt.path);
       // Queued: the worktree is in use until the task is done or cancelled.
-      const busy = removeTaskWorktree(env.db, { task_id: r.data.task_id });
+      const busy = await removeTaskWorktree(env.db, { task_id: r.data.task_id });
       expect(!busy.ok && busy.code).toBe("invalid_state");
     } finally { cleanup(); }
   }), 30_000);
@@ -124,11 +124,11 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
 
       // While ANY task in the worktree is active, it stays.
       env.db.run(`UPDATE tasks SET status = 'running' WHERE id = ?`, [r.data.task_id]);
-      const busy = removeTaskWorktree(env.db, { task_id: "parent00-task" });
+      const busy = await removeTaskWorktree(env.db, { task_id: "parent00-task" });
       expect(!busy.ok && busy.code).toBe("invalid_state");
       env.db.run(`UPDATE tasks SET status = 'completed' WHERE id = ?`, [r.data.task_id]);
 
-      const gone = removeTaskWorktree(env.db, { task_id: "parent00-task", force: true });
+      const gone = await removeTaskWorktree(env.db, { task_id: "parent00-task", force: true });
       if (!gone.ok) throw new Error(JSON.stringify(gone));
       const again = await continueTask(env.db, cfg, { task_id: "parent00-task", prompt: "more" });
       expect(!again.ok && again.code).toBe("worktree_removed");
@@ -171,8 +171,8 @@ describe.skipIf(!HAS_GIT)("worktree retention", () => {
       const recent = mk("cccccccc-1", "completed", now - 1 * day);
       const active = mk("dddddddd-1", "running", now - 30 * day);
 
-      expect(pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 0 }, now)).toBe(0);
-      expect(pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now)).toBe(1);
+      expect(await pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 0 }, now)).toBe(0);
+      expect(await pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now)).toBe(1);
       expect(existsSync(oldClean.path)).toBe(false);
       expect(git(repo, "branch", "--list", oldClean.branch)).toContain(oldClean.branch);
       expect(existsSync(join(oldDirty.path, "unsaved.txt"))).toBe(true);
@@ -187,7 +187,7 @@ describe.skipIf(!HAS_GIT)("worktree retention", () => {
         `INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, worktree_path, worktree_branch, worktree_repo)
          VALUES ('eeeeeeee-1', 'w', ?, 'completed', 'dispatch', 0, ?, ?, 'foreign', ?)`,
         [foreign, now - 30 * day, foreign, repo]);
-      pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now);
+      await pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now);
       expect(existsSync(foreign)).toBe(true);
     } finally { cleanup(); }
   }), 30_000);

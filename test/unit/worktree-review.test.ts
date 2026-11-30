@@ -12,7 +12,7 @@
 //   5. retention looks at a skipped worktree again later.
 
 import { describe, test, expect } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { withEnv, CAN_SYMLINK, outsideHomeDir } from "./_helpers.ts";
@@ -25,7 +25,7 @@ import { continueTask } from "../../src/tools/continue-task.ts";
 import { requestFingerprint } from "../../src/tools/request-key.ts";
 import { pruneWorktrees } from "../../src/reaper.ts";
 import { canonicalize } from "../../src/security/paths.ts";
-import { resolveExecutable } from "../../src/platform/spawn.ts";
+import { processStartTime, resolveExecutable } from "../../src/platform/spawn.ts";
 
 const HAS_GIT = resolveExecutable("git") !== null;
 
@@ -106,18 +106,18 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
       git(wt.path, "commit", "-q", "-m", "on no branch");
       expect(git(wt.path, "status", "--porcelain")).toBe(""); // clean, yet not safe
 
-      const r = removeTaskWorktree(env.db, { task_id: "detach00-task" });
+      const r = await removeTaskWorktree(env.db, { task_id: "detach00-task" });
       expect(!r.ok && r.code).toBe("unreferenced_commits");
       expect(existsSync(wt.path)).toBe(true);
       // The claim was released: the task is not marked removed.
       expect(env.db.get<{ r: number | null }>(`SELECT worktree_removed_at AS r FROM tasks WHERE id = 'detach00-task'`)?.r).toBeNull();
 
-      expect(pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 }, now)).toBe(0);
+      expect(await pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 }, now)).toBe(0);
       expect(existsSync(join(wt.path, "only-here.txt"))).toBe(true);
 
       // With a branch on it, removal is safe again.
       git(wt.path, "branch", "keep-this");
-      const ok = removeTaskWorktree(env.db, { task_id: "detach00-task" });
+      const ok = await removeTaskWorktree(env.db, { task_id: "detach00-task" });
       if (!ok.ok) throw new Error(JSON.stringify(ok));
       expect(git(repo, "log", "-1", "--format=%s", "keep-this")).toBe("on no branch");
     } finally { cleanup(); }
@@ -177,10 +177,10 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
       const wt = recorded(env, cfg, repo, "retry000-task", now - 30 * day);
       writeFileSync(join(wt.path, "wip.txt"), "x");
       const opts = { worktreesDir: worktreesDir(cfg), retentionDays: 14 };
-      expect(pruneWorktrees(env.db, opts, now)).toBe(0);
+      expect(await pruneWorktrees(env.db, opts, now)).toBe(0);
       rmSync(join(wt.path, "wip.txt"));
-      expect(pruneWorktrees(env.db, opts, now + 60 * 60 * 1000)).toBe(0); // within the retry window
-      expect(pruneWorktrees(env.db, opts, now + 7 * 60 * 60 * 1000)).toBe(1);
+      expect(await pruneWorktrees(env.db, opts, now + 60 * 60 * 1000)).toBe(0); // within the retry window
+      expect(await pruneWorktrees(env.db, opts, now + 7 * 60 * 60 * 1000)).toBe(1);
       expect(existsSync(wt.path)).toBe(false);
     } finally { cleanup(); }
   }));
@@ -223,7 +223,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
     try {
       const wt = recorded(env, cfg, repo, "claimed0-task");
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe("claimed");
-      const r = removeTaskWorktree(env.db, { task_id: "claimed0-task", force: true });
+      const r = await removeTaskWorktree(env.db, { task_id: "claimed0-task", force: true });
       expect(!r.ok && r.code).toBe("removal_in_progress");
       expect(existsSync(wt.path)).toBe(true);
     } finally { cleanup(); }
@@ -237,7 +237,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
       // Not marked removed — and the dead claim does not block.
       const c = await continueTask(env.db, cfg, { task_id: "stale000-task", prompt: "more", wait_seconds: 20 });
       if (!c.ok || c.data.status !== "completed") throw new Error(JSON.stringify(c));
-      const r = removeTaskWorktree(env.db, { task_id: "stale000-task", force: true });
+      const r = await removeTaskWorktree(env.db, { task_id: "stale000-task", force: true });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(existsSync(wt.path)).toBe(false);
       expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE worktree_removed_at IS NULL`)?.n).toBe(0);
@@ -314,7 +314,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
       const wt = recorded(env, cfg, repo, "keyed000-task");
       const first = await continueTask(env.db, cfg, { task_id: "keyed000-task", prompt: "more", request_key: "c1", created_by: "claude", wait_seconds: 20 });
       if (!first.ok || first.data.status !== "completed") throw new Error(JSON.stringify(first));
-      const gone = removeTaskWorktree(env.db, { task_id: "keyed000-task", force: true });
+      const gone = await removeTaskWorktree(env.db, { task_id: "keyed000-task", force: true });
       if (!gone.ok) throw new Error(JSON.stringify(gone));
       expect(existsSync(wt.path)).toBe(false);
       const retry = await continueTask(env.db, cfg, { task_id: "keyed000-task", prompt: "more", request_key: "c1", created_by: "claude" });
@@ -340,7 +340,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
       const b = recorded(env, cfg, repo, "handdel2-task");
       rmSync(a.path, { recursive: true, force: true });
       rmSync(b.path, { recursive: true, force: true });
-      const r = removeTaskWorktree(env.db, { task_id: "handdel1-task", delete_branch: true });
+      const r = await removeTaskWorktree(env.db, { task_id: "handdel1-task", delete_branch: true });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(r.data.branch_deleted).toBe(true);
       const listed = git(repo, "worktree", "list", "--porcelain");
@@ -392,7 +392,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
         { resumeSessionId: "sess-1", parentTaskId: "replace0-task", worktree: { ...wt, runCwd: wt.path } });
       expect(!r.ok && r.code).toBe("worktree_escape");
-      const rm = removeTaskWorktree(env.db, { task_id: "replace0-task", force: true });
+      const rm = await removeTaskWorktree(env.db, { task_id: "replace0-task", force: true });
       expect(!rm.ok && rm.code).toBe("not_this_worktree");
       expect(existsSync(wt.path)).toBe(true);
     } finally { cleanup(); }
@@ -408,10 +408,10 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
       git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "detached work");
       const sha = git(wt.path, "rev-parse", "HEAD");
       rmSync(wt.path, { recursive: true, force: true });
-      const r = removeTaskWorktree(env.db, { task_id: "handdet0-task" });
+      const r = await removeTaskWorktree(env.db, { task_id: "handdet0-task" });
       expect(!r.ok && r.code).toBe("unreferenced_commits");
       expect(git(repo, "worktree", "list", "--porcelain")).toContain(sha);
-      const forced = removeTaskWorktree(env.db, { task_id: "handdet0-task", force: true });
+      const forced = await removeTaskWorktree(env.db, { task_id: "handdet0-task", force: true });
       if (!forced.ok) throw new Error(JSON.stringify(forced));
     } finally { cleanup(); }
   }));
@@ -459,7 +459,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
         { resumeSessionId: "sess-1", parentTaskId: "readd000-task", worktree: { ...wt, runCwd: wt.path } });
       expect(!r.ok && r.code).toBe("worktree_escape");
-      const rm = removeTaskWorktree(env.db, { task_id: "readd000-task", force: true });
+      const rm = await removeTaskWorktree(env.db, { task_id: "readd000-task", force: true });
       expect(!rm.ok && rm.code).toBe("not_this_worktree");
       expect(existsSync(wt.path)).toBe(true);
     } finally { cleanup(); }
@@ -473,7 +473,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
       git(repo, "worktree", "move", wt.path, movedTo);
       git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
       rmSync(wt.path, { recursive: true, force: true });
-      const rm = removeTaskWorktree(env.db, { task_id: "movedel0-task", force: true });
+      const rm = await removeTaskWorktree(env.db, { task_id: "movedel0-task", force: true });
       expect(!rm.ok && rm.code).toBe("not_this_worktree");
       expect(git(repo, "worktree", "list", "--porcelain")).toContain(basename(wt.path));
       expect(existsSync(movedTo)).toBe(true);
@@ -485,9 +485,75 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
     try {
       const wt = recorded(env, cfg, repo, "liveproc-task", Date.now());
       env.db.run(`UPDATE tasks SET pid = ? WHERE id = 'liveproc-task'`, [process.pid]);
-      const rm = removeTaskWorktree(env.db, { task_id: "liveproc-task", force: true });
+      const rm = await removeTaskWorktree(env.db, { task_id: "liveproc-task", force: true });
       expect(!rm.ok && rm.code).toBe("process_running");
       expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+});
+
+const GIT_VERSION = (() => {
+  const m = /(\d+)\.(\d+)/.exec(HAS_GIT ? Bun.spawnSync({ cmd: ["git", "--version"], stdout: "pipe" }).stdout.toString() : "");
+  return m ? Number(m[1]) * 1000 + Number(m[2]) : 0;
+})();
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 7", () => {
+  test("ignored files count as something removal would lose: refused without force, skipped by retention", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      writeFileSync(join(repo, ".gitignore"), ".env\n");
+      git(repo, "add", "-A");
+      git(repo, "commit", "-q", "-m", "ignore .env");
+      const day = 24 * 60 * 60 * 1000;
+      const now = 300 * day;
+      const wt = recorded(env, cfg, repo, "ignored0-task", now - 30 * day);
+      writeFileSync(join(wt.path, ".env"), "SECRET=only-copy");
+      expect(git(wt.path, "status", "--porcelain")).toBe(""); // looks clean without --ignored
+      const r = await removeTaskWorktree(env.db, { task_id: "ignored0-task" });
+      expect(!r.ok && r.code).toBe("ignored_files");
+      if (!r.ok) expect(r.error).toContain(".env");
+      expect(await pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 }, now)).toBe(0);
+      expect(existsSync(join(wt.path, ".env"))).toBe(true);
+      const forced = await removeTaskWorktree(env.db, { task_id: "ignored0-task", force: true });
+      if (!forced.ok) throw new Error(JSON.stringify(forced));
+      expect(existsSync(wt.path)).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test("retention never removes a worktree under a live process — and a reused pid does not block it", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const now = 400 * day;
+      const wt = recorded(env, cfg, repo, "liveret0-task", now - 30 * day);
+      const me = await processStartTime(process.pid);
+      if (!me) throw new Error("could not read this process's start time");
+      const opts = { worktreesDir: worktreesDir(cfg), retentionDays: 14 };
+      // The recorded process is alive and is the same process: kept.
+      env.db.run(`UPDATE tasks SET pid = ?, pid_start_token = ? WHERE id = 'liveret0-task'`, [process.pid, me.token]);
+      expect(await pruneWorktrees(env.db, opts, now)).toBe(0);
+      expect(existsSync(wt.path)).toBe(true);
+      // The same pid with a different start: a reused pid, not ours.
+      env.db.run(`UPDATE tasks SET pid_start_token = 'someone-else' WHERE id = 'liveret0-task'`);
+      expect(await pruneWorktrees(env.db, opts, now + 7 * 60 * 60 * 1000)).toBe(1);
+      expect(existsSync(wt.path)).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test.skipIf(GIT_VERSION < 2048)("worktrees with git's relative links (worktree.useRelativePaths) keep working", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      git(repo, "config", "worktree.useRelativePaths", "true");
+      const wt = recorded(env, cfg, repo, "relpath0-task");
+      expect(readFileSync(join(wt.path, ".git"), "utf-8")).not.toMatch(/gitdir:\s*([A-Za-z]:|\/)/); // really relative
+      const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.runCwd, wait_seconds: 20 },
+        { resumeSessionId: "sess-1", parentTaskId: "relpath0-task", worktree: wt });
+      if (!r.ok || r.data.status !== "completed") throw new Error(JSON.stringify(r));
+      // Deleted by hand, then cleaned up: its own registration is found and dropped.
+      rmSync(wt.path, { recursive: true, force: true });
+      const rm = await removeTaskWorktree(env.db, { task_id: "relpath0-task", delete_branch: true, force: true });
+      if (!rm.ok) throw new Error(JSON.stringify(rm));
+      expect(git(repo, "worktree", "list", "--porcelain")).not.toContain(basename(wt.path));
     } finally { cleanup(); }
   }));
 });

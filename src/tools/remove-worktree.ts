@@ -23,7 +23,7 @@ export interface RemoveWorktreeOutput {
   detail: string;
 }
 
-export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<RemoveWorktreeOutput> {
+export async function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Promise<Result<RemoveWorktreeOutput>> {
   if (!input.task_id || typeof input.task_id !== "string") {
     return { ok: false, error: "task_id is required", code: "invalid_input" };
   }
@@ -48,17 +48,6 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
     const who = active.id === input.task_id ? `task ${input.task_id} is` : `task ${active.id}, in the same worktree, is`;
     return { ok: false as const, error: `${who} ${active.status}; cancel it or let it finish first`, code: "invalid_state" };
   };
-  // Settled is not stopped: a row can be completed while its agent (or
-  // something it started) still runs there. force discards changes; it
-  // does not kill.
-  const live = worktreeLiveProcess(db, row.worktree_path);
-  if (live) {
-    return {
-      ok: false,
-      error: `task ${live.id}'s process (pid ${live.pid}) may still be running in the worktree; cancel_task stops it, then remove the worktree`,
-      code: "process_running",
-    };
-  }
   // Claimed in the shared database before git touches anything, so a
   // continuation starting on another server cannot slip in between — see
   // claimWorktreeRemoval. The directory is touched ONLY under a claim; with
@@ -68,6 +57,21 @@ export function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Result<R
   if (claim === "busy") return busy() ?? { ok: false, error: `a task in worktree ${row.worktree_path} is active; let it finish first`, code: "invalid_state" };
   if (claim === "in_progress") {
     return { ok: false, error: `worktree ${row.worktree_path} is already being removed; check again shortly`, code: "removal_in_progress" };
+  }
+  // Settled is not stopped: a row can be completed while its agent (or
+  // something it started) still runs there. Checked under the claim, so no
+  // continuation can start in between. force discards changes; it does
+  // not kill.
+  if (claim === "claimed") {
+    const live = await worktreeLiveProcess(db, row.worktree_path);
+    if (live) {
+      releaseWorktreeClaim(db, row.worktree_path, at);
+      return {
+        ok: false,
+        error: `task ${live.id}'s process (pid ${live.pid}) may still be running in the worktree; cancel_task stops it, then remove the worktree`,
+        code: "process_running",
+      };
+    }
   }
   const r = removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
     deleteBranch: input.delete_branch === true,
