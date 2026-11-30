@@ -21,8 +21,10 @@
 //   4. PWD — the agent works in the task's directory (OpenCode 2.x trusted
 //      an inherited PWD over its real cwd).
 //
-// OpenCode needs a usable headless model: CEMPALA_OPENCODE_MODEL, e.g.
-// opencode-go/hy4. Without it, OpenCode's block is skipped.
+// Every agent runs with its OWN configuration, OpenCode included: whatever
+// model is configured in OpenCode is the one it uses, as Claude and Codex
+// use theirs. CEMPALA_OPENCODE_MODEL is an optional override, for
+// checking one model in particular.
 
 import { describe, test, expect, afterAll } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -74,10 +76,8 @@ const WRITE = "Create a file named proof.txt in the current directory containing
 
 for (const { id, exe } of AGENTS) {
   const installed = ENABLED && resolveExecutable(exe) !== null;
-  const usable = installed && (id !== "opencode" || !!OPENCODE_MODEL);
-  if (ENABLED && !usable) {
-    console.log(`compat: skipping ${id} — ${installed ? "set CEMPALA_OPENCODE_MODEL to a working headless model" : `${exe} is not on PATH`}`);
-  }
+  const usable = installed;
+  if (ENABLED && !usable) console.log(`compat: skipping ${id} — ${exe} is not on PATH`);
 
   describe.skipIf(!usable)(`compat: ${id}`, () => {
     test("1. a multi-line, %-bearing prompt arrives byte for byte", async () => {

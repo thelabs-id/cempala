@@ -374,10 +374,10 @@ bun run test                # unit tests (bun test test/unit)
 bun run test:install        # installer tests
 bun run test:uninstall      # uninstaller tests
 bun run test:integration    # exercises real Codex, Claude, and Antigravity CLIs
-# Set CEMPALA_OPENCODE_INTEGRATION=1 and CEMPALA_OPENCODE_MODEL=<provider/model>
-# to include the live OpenCode dispatch test (and ensure OpenCode is on PATH).
+# Set CEMPALA_OPENCODE_INTEGRATION=1 to include the live OpenCode dispatch test
+# (with OpenCode on PATH; it uses the model configured in OpenCode).
 bun run test:compat         # per-agent compatibility: re-run after upgrading any agent CLI
-#   (set CEMPALA_OPENCODE_MODEL=<provider/model> to include OpenCode)
+#   (every installed agent, each with its own configured model)
 bun run build               # compile a binary for this platform
 ```
 
