@@ -147,3 +147,31 @@ describe("output retention (opt-in)", () => {
     expect(loadConfig(ok).server.worktree_retention_days).toBe(14);
   });
 });
+
+describe("output retention resumes where it stopped", () => {
+  test("rows it must keep skipping, more than one window's worth, never hold back the rows behind them", withEnv((env) => {
+    const dir = mkdtempSync(join(tmpdir(), "cempala-cursor-"));
+    try {
+      const outDir = join(dir, "outputs");
+      mkdirSync(outDir);
+      const DAY = 24 * 60 * 60 * 1000;
+      const now = Date.now();
+      // 1,200 old rows whose process still exists (this test runner): kept, every time.
+      env.db.raw.transaction(() => {
+        for (let i = 0; i < 1200; i++) {
+          env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file, pid)
+                      VALUES (?, 'w', '/w', 'completed', 'dispatch', 0, ?, ?, ?)`, [`held-${String(i).padStart(4, "0")}`, 1 + i, join(outDir, `held-${i}.log`), process.pid]);
+        }
+      })();
+      // Behind them all, one that can go.
+      const idle = join(outDir, "idle.log");
+      writeFileSync(idle, "x");
+      utimesSync(idle, new Date(now - 40 * DAY), new Date(now - 40 * DAY));
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file) VALUES ('idle', 'w', '/w', 'completed', 'dispatch', 0, 5000, ?)`, [idle]);
+      let pruned = 0;
+      for (let pass = 0; pass < 3 && existsSync(idle); pass++) pruned += pruneOutputs(env.db, { outputDir: outDir, retentionDays: 1 }, now);
+      expect(existsSync(idle)).toBe(false);
+      expect(pruned).toBe(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }));
+});

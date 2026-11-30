@@ -621,6 +621,45 @@ async function macEnvironments(pidArg: string | null): Promise<Map<number, strin
 }
 
 /**
+ * Windows: the real agent behind a launcher shim, and its start token, or
+ * null (also on every other platform, where the recorded pid is the agent).
+ *
+ * An npm .cmd shim is cmd.exe running the agent; the agent can outlive it,
+ * and once it has, nothing recorded at launch identified it. This walks the
+ * launcher's children (through nested cmd.exe, past conhost.exe), polling
+ * briefly since the shim starts the agent a moment after it starts itself,
+ * and reads the agent's start time in the same PowerShell call — one
+ * launch, not one per poll. Callers persist the answer only if the launcher
+ * still runs afterwards, so the parent link it was read through still held.
+ */
+export async function agentBehindLauncher(launcherPid: number, timeoutMs = 8000): Promise<{ pid: number; token: string } | null> {
+  if (process.platform !== "win32" || !Number.isInteger(launcherPid) || launcherPid <= 0) return null;
+  const tries = Math.max(1, Math.ceil(timeoutMs / 300));
+  const script = [
+    `for ($i = 0; $i -lt ${tries}; $i++) {`,
+    `  $p = ${launcherPid}; $found = $null`,
+    "  for ($d = 0; $d -lt 4; $d++) {",
+    "    $c = @(Get-CimInstance Win32_Process -Filter \"ParentProcessId=$p\" | Where-Object { $_.Name -ne 'conhost.exe' }) | Select-Object -First 1",
+    "    if (-not $c) { break }",
+    "    if ($c.Name -ieq 'cmd.exe') { $p = $c.ProcessId; continue }",
+    "    $found = $c; break",
+    "  }",
+    "  if ($found) { $t = (Get-Process -Id $found.ProcessId -ErrorAction SilentlyContinue).StartTime; if ($t) { \"$($found.ProcessId) $($t.ToUniversalTime().Ticks)\"; exit 0 } }",
+    `  if (-not (Get-Process -Id ${launcherPid} -ErrorAction SilentlyContinue)) { exit 1 }`,
+    "  Start-Sleep -Milliseconds 300",
+    "}",
+    "exit 1",
+  ].join("\n");
+  try {
+    const p = spawn({ cmd: ["powershell", "-NoProfile", "-NonInteractive", "-Command", script], stdout: "pipe", stderr: "ignore" });
+    const out = (await new Response(p.stdout).text()).trim();
+    if ((await p.exited) !== 0) return null;
+    const m = /^(\d+) (\d+)$/.exec(out);
+    return m ? { pid: Number(m[1]), token: `win:${m[2]}` } : null;
+  } catch { return null; }
+}
+
+/**
  * Synchronous and coarse: whether `pid`, or (POSIX) a process group it led,
  * still exists at all — zombies and reused pids included. For callers that
  * only need to hold off when in doubt, such as output retention.

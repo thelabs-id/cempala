@@ -38,7 +38,7 @@ import { resolveAgentArgv, readOnlyProblem, type AgentId, type NetworkEnforcemen
 import { AGENT_IDS } from "../config.ts";
 import { parseAgentOutput, reconcileOutcome, readCaptureTail, OUTPUT_READ_LIMIT_BYTES, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./task-liveness.ts";
-import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processStartTime, terminateTree, TASK_ID_ENV } from "../platform/spawn.ts";
+import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processStartTime, terminateTree, TASK_ID_ENV, agentBehindLauncher } from "../platform/spawn.ts";
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
@@ -1117,6 +1117,17 @@ async function runTaskRow(
         [pidStartedAt.at, pidStartedAt.token, id, handle.pid]);
     }
   }).catch(() => { /* identity stays unrecorded; cancel reports unconfirmed */ });
+  // Windows launcher shim: identify the agent behind it too, the same way
+  // and on the same condition (the launcher still holds it afterwards), so
+  // that after the launcher exits a quiet agent can still be told apart
+  // from a finished one (worktree removal, tools/worktree.ts).
+  if (!handle.pidIsAgent) {
+    void agentBehindLauncher(handle.pid).then((agent) => {
+      if (agent !== null && handle.running()) {
+        db.run(`UPDATE tasks SET agent_pid = ?, agent_pid_token = ? WHERE id = ? AND pid = ?`, [agent.pid, agent.token, id, handle.pid]);
+      }
+    }).catch(() => { /* unrecorded: removal falls back to output evidence */ });
+  }
 
   // A cancel can land between the row turning `running` and the pid being
   // recorded just above: it finds no pid, records the request and returns.
