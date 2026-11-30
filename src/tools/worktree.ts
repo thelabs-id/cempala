@@ -18,7 +18,7 @@
 // cannot change what runs.
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { ACTIVITY_GRACE_MS } from "./task-liveness.ts";
+import { ACTIVITY_GRACE_MS, assessTask } from "./task-liveness.ts";
 import type { DB } from "../db/client.ts";
 import { canonicalize, isInside } from "../security/paths.ts";
 import { basename, dirname, join, resolve } from "node:path";
@@ -203,11 +203,17 @@ function registeredHeadUnreferenced(repo: string, path: string): string | null {
 function unreferencedHead(path: string): string | null {
   const head = git(["-C", path, "rev-parse", "--verify", "HEAD"]);
   if (head.code !== 0) return null; // no commit checked out: nothing to lose
-  const refs = git(["-C", path, "for-each-ref", "--count=1", "--contains", head.out, "refs/heads/", "refs/tags/"]);
-  if (refs.code !== 0) return `could not check whether HEAD ${head.out.slice(0, 12)} is on a branch (${refs.err})`;
-  return refs.out === ""
-    ? `the worktree's HEAD (${head.out.slice(0, 12)}) is on no branch or tag, so removing the worktree would leave those commits unreferenced; create a branch for them, or pass force: true`
-    : null;
+  // Not only the current HEAD: everything the worktree's HEAD has pointed
+  // at. An agent can commit on a detached HEAD and then switch back to its
+  // branch — the worktree is clean, and those commits survive only in this
+  // worktree's HEAD reflog, which removal deletes with it.
+  const reflog = git(["-C", path, "log", "-g", "--format=%H", "-n", "1000", "HEAD"]);
+  const tips = [...new Set([head.out, ...(reflog.code === 0 ? reflog.out.split(/\r?\n/).filter(Boolean) : [])])];
+  const lost = git(["-C", path, "rev-list", "--max-count=1", ...tips, "--not", "--branches", "--tags"]);
+  if (lost.code !== 0) return `could not check whether the worktree's commits are on a branch (${lost.err})`;
+  return lost.out === ""
+    ? null
+    : `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag (made on a detached HEAD), so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
 }
 
 const ACTIVE = "'pending', 'claimed', 'running'";
@@ -349,7 +355,13 @@ export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.
  * Only recent rows are asked: an old pid has likely been reused, and
  * would block removal for no reason.
  */
-export async function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): Promise<{ id: string; pid: number } | undefined> {
+/**
+ * `certain: false` — not known to be running, but its exit cannot be
+ * confirmed either: a launcher shim is gone and the agent behind it never
+ * reported finishing. Retention leaves such a worktree; remove_worktree
+ * removes it only with force, as the caller's explicit decision.
+ */
+export async function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): Promise<{ id: string; pid: number; certain: boolean } | undefined> {
   const rows = db.all<{ id: string; pid: number; token: string | null; at: number; agent: number | null; out: string | null }>(
     `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at,
             pid_is_agent AS agent, output_file AS out
@@ -362,14 +374,17 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
     // The leader exited but its process group still runs (POSIX): that is
     // this run's own group — a pid reused since would lead a group of its
     // own only by making one — so it counts at any age, token or not.
-    if (going === "group") return { id: r.id, pid: r.pid };
+    if (going === "group") return { id: r.id, pid: r.pid, certain: true };
     if (going === null) {
       // A dead LAUNCHER proves nothing: on Windows the recorded pid can be an
       // npm .cmd shim the agent outlives. The same evidence task liveness
       // uses (tools/task-liveness.ts) then decides — output still being
       // written within the activity grace means the agent may still be
       // working in the worktree.
-      if (r.agent === 0 && r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid };
+      if (r.agent === 0) {
+        const gone = launcherGone(r, now);
+        if (gone) return gone;
+      }
       continue;
     }
     if (r.token) {
@@ -377,17 +392,31 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // the same moment. A pid now belonging to something else is no reason
       // to keep the worktree; one whose start cannot be read is, to be safe.
       const started = await processStartTime(r.pid);
-      if (started === null || started.token === r.token) return { id: r.id, pid: r.pid };
+      if (started === null || started.token === r.token) return { id: r.id, pid: r.pid, certain: true };
       // The pid now belongs to another process, so the recorded one is gone —
       // and a gone LAUNCHER still says nothing about the agent behind it.
-      if (r.agent === 0 && r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid };
+      if (r.agent === 0) {
+        const gone = launcherGone(r, now);
+        if (gone) return gone;
+      }
       continue;
     }
     // No identity recorded: trusted only while recent, since an old pid has
     // likely been reused and would otherwise block removal for good.
-    if (r.at >= now - 60 * 60 * 1000) return { id: r.id, pid: r.pid };
+    if (r.at >= now - 60 * 60 * 1000) return { id: r.id, pid: r.pid, certain: true };
   }
   return undefined;
+}
+
+/**
+ * A launcher (pid_is_agent = 0) that is gone: the agent behind it may not
+ * be. Still writing output: running. Output carrying its final verdict:
+ * finished. Neither: unconfirmed.
+ */
+function launcherGone(r: { id: string; pid: number; out: string | null }, now: number): { id: string; pid: number; certain: boolean } | undefined {
+  if (r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid, certain: true };
+  const seen = assessTask({ pid: null, pidIsAgent: false, outputFile: r.out, now });
+  return seen.state === "finished" ? undefined : { id: r.id, pid: r.pid, certain: false };
 }
 
 function recentlyWritten(files: string[], now: number): boolean {

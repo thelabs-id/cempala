@@ -64,11 +64,15 @@ export async function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Pr
   // not kill.
   if (claim === "claimed") {
     const live = await worktreeLiveProcess(db, row.worktree_path);
-    if (live) {
+    // Known to be running: never, force or not. Unconfirmed (a launcher
+    // gone, its agent never reported finishing): only with force.
+    if (live && (live.certain || input.force !== true)) {
       releaseWorktreeClaim(db, row.worktree_path, at);
       return {
         ok: false,
-        error: `task ${live.id}'s process (pid ${live.pid}) may still be running in the worktree; cancel_task stops it, then remove the worktree`,
+        error: live.certain
+          ? `task ${live.id}'s process (pid ${live.pid}) may still be running in the worktree; cancel_task stops it, then remove the worktree`
+          : `task ${live.id}'s launcher (pid ${live.pid}) has exited, but its agent never reported finishing, so it may still be working in the worktree; pass force: true if you know it has stopped`,
         code: "process_running",
       };
     }

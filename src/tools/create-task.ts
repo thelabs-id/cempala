@@ -205,19 +205,24 @@ export function createTask(
   // The request as ASKED — fixed now, so a later claim rewriting assigned_to
   // cannot turn an exact retry into a conflict, and a changed `deliver` is
   // recognised as different work rather than answered with the old task.
-  const fingerprint = requestFingerprint({
+  const fingerprintParts = {
     via: "mailbox", description: input.description, assigned_to: input.assigned_to ?? null,
     cwd: requestedPath(input.cwd), deliver: input.deliver !== false, read_only: input.read_only === true,
     // Only when set: a fingerprint hashes every key, a null one included,
     // so adding `isolation: null` to every request would make a retry of a
     // row recorded by an older cempala a request_key_conflict.
     ...(input.isolation ? { isolation: input.isolation } : {}),
-  });
+  };
+  const fingerprint = requestFingerprint(fingerprintParts);
+  // The same request as written by a development build between releases,
+  // which hashed `isolation: null` into every request: still this request.
+  // (An isolated request has no such twin — it is always different work.)
+  const legacyFingerprint = input.isolation ? null : requestFingerprint({ ...fingerprintParts, isolation: null });
   const answerDuplicate = (): Result<CreateTaskOutput> | null => {
     if (requestKey === null) return null;
     const existing = findByRequestKey(db, input.created_by, requestKey);
     if (!existing) return null;
-    const mismatch = keyMismatch(existing, fingerprint);
+    const mismatch = keyMismatch(existing, fingerprint, [legacyFingerprint]);
     if (mismatch) return { ok: false, error: mismatch, code: "request_key_conflict" };
     // A rejection stays a rejection on retry (FR-9), as it does in dispatch.
     if (existing.status === "rejected") {

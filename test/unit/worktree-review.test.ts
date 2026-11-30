@@ -768,3 +768,70 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 12", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
+  test("a commit made on a detached HEAD and left behind by switching back is not lost", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "reflog00-task");
+      git(wt.path, "checkout", "-q", "--detach");
+      writeFileSync(join(wt.path, "detached.txt"), "x");
+      git(wt.path, "add", "-A");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "left behind");
+      git(wt.path, "checkout", "-q", wt.branch); // back on the branch: HEAD is referenced, the commit is not
+      expect(git(wt.path, "status", "--porcelain")).toBe("");
+      const r = await removeTaskWorktree(env.db, { task_id: "reflog00-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a gone launcher whose agent never reported finishing: retention leaves it, remove_worktree needs force", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const out = join(repo, "..", "unfinished.log");
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const wt = recorded(env, cfg, repo, "unconf00-task", Date.now() - 30 * day);
+      writeFileSync(out, "working on it...\n");
+      utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000)); // quiet for two hours
+      env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'unconf00-task'`, [out]);
+      expect(await pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 })).toBe(0);
+      const r = await removeTaskWorktree(env.db, { task_id: "unconf00-task" });
+      expect(!r.ok && r.code).toBe("process_running");
+      if (!r.ok) expect(r.error).toContain("never reported finishing");
+      const forced = await removeTaskWorktree(env.db, { task_id: "unconf00-task", force: true });
+      if (!forced.ok) throw new Error(JSON.stringify(forced));
+      expect(existsSync(wt.path)).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test("a gone launcher whose agent DID report finishing does not hold the worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const out = join(repo, "..", "finished.log");
+    try {
+      const wt = recorded(env, cfg, repo, "finish10-task", Date.now() - 1000);
+      writeFileSync(out, JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }) + "\n");
+      utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
+      env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'finish10-task'`, [out]);
+      const r = await removeTaskWorktree(env.db, { task_id: "finish10-task" });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(existsSync(wt.path)).toBe(false);
+    } finally { cleanup(); }
+  }));
+
+  test("a retry of a request a development build fingerprinted with isolation: null is still a duplicate", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const devShape = requestFingerprint({
+        via: "mailbox", description: "work", assigned_to: null, cwd: requestedPath(repo), deliver: false, read_only: false, isolation: null,
+      });
+      env.db.run(`INSERT INTO agents(id, display_name, created_at) VALUES ('me', 'me', 0)`);
+      env.db.run(
+        `INSERT INTO tasks(id, description, created_by, cwd, status, via, created_at, request_key, request_fingerprint)
+         VALUES ('dev-task', 'work', 'me', ?, 'pending', 'mailbox', 0, 'k2', ?)`, [canonicalize(repo), devShape]);
+      const r = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k2" });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.data.status).toBe("duplicate");
+    } finally { cleanup(); }
+  }));
+});

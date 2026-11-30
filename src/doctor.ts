@@ -304,7 +304,9 @@ export async function runDoctor(opts: { probe: boolean; self: string; version: s
         // Worktrees left behind by isolated tasks: not a problem, but they
         // accumulate unless removed or given a retention.
         if (cols("tasks").includes("worktree_removed_at")) {
-          const held = n(`SELECT count(DISTINCT worktree_path) AS n FROM tasks WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL`);
+          // Only those still on disk: one deleted by hand is not "held".
+          const held = (db.prepare(`SELECT DISTINCT worktree_path AS p FROM tasks WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL`).all() as { p: string }[])
+            .filter((r) => existsSync(r.p)).length;
           if (held > 0) {
             checks.push({
               level: "info", area: "worktrees",

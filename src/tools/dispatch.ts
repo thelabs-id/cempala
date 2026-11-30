@@ -371,7 +371,7 @@ export async function dispatch(
   if (keyProblem) return { ok: false, error: keyProblem, code: "invalid_input" };
   // Everything that defines this request, execution options included —
   // a retry that changes any of them is different work, not a duplicate.
-  const fingerprint = requestFingerprint({
+  const fingerprintParts = {
     // The cwd as REQUESTED (absolutized, symlinks not followed): what the
     // path resolves to can change between attempts — that is a fact about
     // the filesystem to re-judge, not a different request.
@@ -384,12 +384,17 @@ export async function dispatch(
     // so adding `isolation: null` to every request would make a retry of a
     // row recorded by an older cempala a request_key_conflict.
     ...(input.isolation ? { isolation: input.isolation } : {}),
-  });
+  };
+  const fingerprint = requestFingerprint(fingerprintParts);
+  // The same request as written by a development build between releases,
+  // which hashed `isolation: null` into every request: still this request.
+  // (An isolated request has no such twin — it is always different work.)
+  const legacyFingerprint = input.isolation ? null : requestFingerprint({ ...fingerprintParts, isolation: null });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
     const existing = findByRequestKey(db, createdBy, requestKey);
     if (!existing) return null;
-    const mismatch = keyMismatch(existing, fingerprint);
+    const mismatch = keyMismatch(existing, fingerprint, [legacyFingerprint]);
     if (mismatch) return { ok: false, error: mismatch, code: "request_key_conflict" };
     if (existing.status === "rejected") {
       return {
