@@ -155,6 +155,15 @@ export interface DispatchContinuation {
   reserveAttempt?: number;
 }
 
+/**
+ * Internal-only: what kind of task this is, when it is not a plain one.
+ * "review" marks a task started by the review tool, so check_task can parse
+ * its verdict. Never on the MCP schema of dispatch itself.
+ */
+export interface DispatchKind {
+  kind?: "review";
+}
+
 /** How many times a continuation starts over on a changed session before answering session_busy. */
 const MAX_RESERVE_ATTEMPTS = 5;
 
@@ -254,6 +263,7 @@ export async function dispatch(
   cfg: AppConfig,
   input: DispatchInput,
   continuation?: DispatchContinuation,
+  extras?: DispatchKind,
 ): Promise<Result<DispatchOutput | DispatchDuplicate>> {
   if (!input.target_agent || !input.prompt || !input.cwd) {
     return { ok: false, error: "target_agent, prompt, and cwd are required", code: "invalid_input" };
@@ -402,6 +412,7 @@ export async function dispatch(
     // (v0.7.0 had neither key) a request_key_conflict.
     ...(continuation ? { resume: { session: continuation.resumeSessionId, parent: continuation.parentTaskId } } : {}),
     ...(input.isolation ? { isolation: input.isolation } : {}),
+    ...(extras?.kind ? { kind: extras.kind } : {}),
   };
   const fingerprint = requestFingerprint(fingerprintParts);
   // The same request as written by builds that hashed the unset keys as
@@ -490,7 +501,7 @@ export async function dispatch(
         code: "session_busy",
       };
     }
-    return dispatch(db, cfg, input, { ...continuation, reserveAttempt: attempt });
+    return dispatch(db, cfg, input, { ...continuation, reserveAttempt: attempt }, extras);
   };
   if (continuation) {
     const { live, snapshot } = await sessionLiveRun(db, continuation.resumeSessionId, continuation.parentTaskId);
@@ -560,14 +571,15 @@ export async function dispatch(
         // and it still carries its session id then — so without the grant a
         // continuation of it would read "no limits". A row recorded with any
         // other verdict was granted nothing.
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, allowed_tools, policy_allow_network, policy_read_only)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, allowed_tools, policy_allow_network, policy_read_only, task_kind)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
          completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
          continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null,
          worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null, worktree?.gitDir ?? null,
          Array.isArray(input.allowed_tools) ? JSON.stringify([...input.allowed_tools].sort()) : null,
-         status === "pending" ? (allowNetwork ? 1 : 0) : null, status === "pending" ? (readOnly ? 1 : 0) : null],
+         status === "pending" ? (allowNetwork ? 1 : 0) : null, status === "pending" ? (readOnly ? 1 : 0) : null,
+         extras?.kind ?? null],
       );
       return true;
     } catch (err) {
@@ -658,6 +670,7 @@ export async function dispatch(
     // Mark the child one hop deep, so the cempala it starts for itself
     // refuses further dispatches and only records further tasks.
     extraEnv: childDepthEnv(),
+    requireNoNetwork: extras?.kind === "review",
   });
 
   if (verdict.kind === "rejected") {
@@ -876,6 +889,12 @@ export interface ExecutableTaskParams {
   readOnly?: boolean;
   /** Resume the agent's own session (continue_task). */
   resumeSessionId?: string;
+  /**
+   * The run must not reach the network: refused before launch when the
+   * resolved command cannot enforce that (network_enforcement
+   * "not_enforceable"). Set for reviews (tools/review.ts).
+   */
+  requireNoNetwork?: boolean;
 }
 
 /**
@@ -982,6 +1001,11 @@ export function classifyForExecution(
     p.readOnly === true,
     p.resumeSessionId,
   );
+
+  if (p.requireNoNetwork && (p.allowNetwork || resolved.network_enforcement === "not_enforceable" || resolved.network_enforcement === "allowed")) {
+    const why = `${p.target_agent} cannot be run without network access here (network_enforcement would be ${p.allowNetwork ? "allowed" : resolved.network_enforcement}), and this run requires it`;
+    return { kind: "rejected", error: `${why}; rejected before launch`, code: "network_unenforceable", record: `rejected before launch: ${why}` };
+  }
 
   // Fail closed BEFORE launch when the command line cannot carry what it
   // holds. Prompts normally travel on stdin, so this only fires for what is
