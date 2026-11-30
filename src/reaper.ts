@@ -19,6 +19,7 @@
 import { rmSync, statSync } from "node:fs";
 import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
+import { pidOrGroupExists } from "./platform/spawn.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
 import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeLiveProcess } from "./tools/worktree.ts";
@@ -144,8 +145,8 @@ export function pruneOutputs(
   const days = opts.retentionDays ?? 0;
   if (days <= 0) return 0;
   const cutoff = now - days * 24 * 60 * 60 * 1000;
-  const rows = db.all<{ id: string; output_file: string }>(
-    `SELECT id, output_file FROM tasks
+  const rows = db.all<{ id: string; output_file: string; pid: number | null }>(
+    `SELECT id, output_file, pid FROM tasks
       WHERE status IN ('completed', 'failed', 'rejected')
         AND completed_at IS NOT NULL AND completed_at < ?
         AND output_file IS NOT NULL
@@ -163,6 +164,10 @@ export function pruneOutputs(
     // agent that outlived its launcher, or settled early and kept going —
     // and is the evidence liveness checks read. Left for a later pass.
     if (writtenRecently([r.output_file, `${r.output_file}.err`], now)) continue;
+    // Quiet is not over: a settled task whose process (or POSIX group) still
+    // exists can resume writing into a capture that was unlinked under it.
+    // Coarse on purpose — a reused pid only delays the prune.
+    if (r.pid !== null && pidOrGroupExists(r.pid)) continue;
     if (isInside(r.output_file, opts.outputDir)) {
       let allGone = true;
       for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {

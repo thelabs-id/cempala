@@ -621,6 +621,18 @@ async function macEnvironments(pidArg: string | null): Promise<Map<number, strin
 }
 
 /**
+ * Synchronous and coarse: whether `pid`, or (POSIX) a process group it led,
+ * still exists at all — zombies and reused pids included. For callers that
+ * only need to hold off when in doubt, such as output retention.
+ */
+export function pidOrGroupExists(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (isAlive(pid)) return true;
+  if (process.platform === "win32") return false;
+  try { process.kill(-pid, 0); return true; } catch (err) { return (err as { code?: string }).code !== "ESRCH"; }
+}
+
+/**
  * Whether the run started as `pid` may still be going — WITHOUT signalling
  * anything. On POSIX the child was the leader of its own process group, and
  * a leader that exited can leave a background child working in the group:

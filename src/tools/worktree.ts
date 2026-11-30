@@ -376,8 +376,11 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // Identity recorded at launch: the same process only if it started at
       // the same moment. A pid now belonging to something else is no reason
       // to keep the worktree; one whose start cannot be read is, to be safe.
-      const now = await processStartTime(r.pid);
-      if (now === null || now.token === r.token) return { id: r.id, pid: r.pid };
+      const started = await processStartTime(r.pid);
+      if (started === null || started.token === r.token) return { id: r.id, pid: r.pid };
+      // The pid now belongs to another process, so the recorded one is gone —
+      // and a gone LAUNCHER still says nothing about the agent behind it.
+      if (r.agent === 0 && r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid };
       continue;
     }
     // No identity recorded: trusted only while recent, since an old pid has

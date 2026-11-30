@@ -718,3 +718,35 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 10", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 11", () => {
+  test("a launcher pid reused by another process still lets recent agent output keep the worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const out = join(repo, "..", "orphan.log");
+    try {
+      const wt = recorded(env, cfg, repo, "reused00-task", Date.now());
+      writeFileSync(out, "agent still writing\n");
+      // The recorded launcher pid is now this test runner: alive, but not the launcher.
+      env.db.run(`UPDATE tasks SET pid = ?, pid_is_agent = 0, pid_start_token = 'not-this-process', output_file = ? WHERE id = 'reused00-task'`, [process.pid, out]);
+      const r = await removeTaskWorktree(env.db, { task_id: "reused00-task", force: true });
+      expect(!r.ok && r.code).toBe("process_running");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("output retention keeps a quiet capture whose process still exists", withEnv(async (env) => {
+    const { cfg, cleanup } = setup(env.cfg);
+    try {
+      const outDir = cfg.server.output_dir;
+      mkdirSync(outDir, { recursive: true });
+      const now = Date.now();
+      const old = new Date(now - 40 * 24 * 60 * 60 * 1000);
+      const f = join(outDir, "quiet.log");
+      writeFileSync(f, "x");
+      utimesSync(f, old, old);
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file, pid) VALUES ('quiet', 'w', '/w', 'completed', 'dispatch', 0, 1, ?, ?)`, [f, process.pid]);
+      expect(pruneOutputs(env.db, { outputDir: outDir, retentionDays: 1 }, now)).toBe(0);
+      expect(existsSync(f)).toBe(true);
+    } finally { cleanup(); }
+  }));
+});
