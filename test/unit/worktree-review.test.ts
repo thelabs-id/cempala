@@ -870,3 +870,42 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 14", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 15", () => {
+  test("a commit that survives only as a reflog entry's OLD value is still protected", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "oldside0-task");
+      git(wt.path, "checkout", "-q", "--detach");
+      writeFileSync(join(wt.path, "detached.txt"), "x");
+      git(wt.path, "add", "-A");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "only an old value");
+      const detached = git(wt.path, "rev-parse", "HEAD");
+      git(wt.path, "checkout", "-q", wt.branch);
+      // What an expiry without --rewrite leaves: only the last entry, whose
+      // OLD value is the detached commit. `git log -g` would not list it.
+      const log = git(wt.path, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD");
+      const last = readFileSync(log, "utf-8").trim().split(/\r?\n/).pop()!;
+      expect(last.startsWith(detached)).toBe(true);
+      writeFileSync(log, last + "\n");
+      expect(git(wt.path, "log", "-g", "--format=%H", "HEAD")).not.toContain(detached);
+      const r = await removeTaskWorktree(env.db, { task_id: "oldside0-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+    } finally { cleanup(); }
+  }));
+
+  test("a hand-deleted worktree of a task older than the identity record needs force to unregister", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "legacy00-task");
+      env.db.run(`UPDATE tasks SET worktree_gitdir = NULL WHERE id = 'legacy00-task'`);
+      rmSync(wt.path, { recursive: true, force: true });
+      const r = await removeTaskWorktree(env.db, { task_id: "legacy00-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      if (!r.ok) expect(r.error).toContain("force");
+      const forced = await removeTaskWorktree(env.db, { task_id: "legacy00-task", force: true });
+      if (!forced.ok) throw new Error(JSON.stringify(forced));
+      expect(git(repo, "worktree", "list", "--porcelain")).not.toContain(basename(wt.path));
+    } finally { cleanup(); }
+  }));
+});

@@ -187,9 +187,11 @@ function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string 
     // reflog (reachable from the main repository as worktrees/<name>/HEAD):
     // a commit made detached and then left by switching back survives only
     // there, and unregistering deletes it.
-    if (gitDir) return commitsOnlyHere(repo, `worktrees/${basename(gitDir)}/HEAD`, head ? [head] : []);
-    if (!head || !lines.includes("detached")) return null;
-    return commitsOnlyHere(repo, head, [head]);
+    if (gitDir) return commitsOnlyHere(repo, join(gitDir, "logs", "HEAD"), head ? [head] : []);
+    // A row older than the identity column: which admin directory holds this
+    // worktree's reflog is not known, so whether it alone keeps commits
+    // cannot be checked. That is the caller's call to make.
+    return `the worktree ${path} is gone, and this task predates the record needed to check its reflog for commits only it references; pass force: true to unregister it anyway`;
   }
   return null; // not registered: nothing references anything through it
 }
@@ -207,22 +209,32 @@ function unreferencedHead(path: string): string | null {
   // at. An agent can commit on a detached HEAD and then switch back to its
   // branch — the worktree is clean, and those commits survive only in this
   // worktree's HEAD reflog, which removal deletes with it.
-  return commitsOnlyHere(path, "HEAD", [head.out]);
+  const logFile = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]);
+  if (logFile.code !== 0) return `could not locate the worktree's reflog (${logFile.err}); pass force: true to remove it anyway`;
+  return commitsOnlyHere(path, logFile.out, [head.out]);
 }
 
 /**
- * Whether any commit in `reflogRef`'s reflog (plus `extra`) is on no
- * branch or tag. The WHOLE reflog, in batches; a check that cannot finish
- * refuses rather than guessing. Null when nothing would be lost.
+ * Whether any commit the reflog in `logFile` mentions (plus `extra`) is on
+ * no branch or tag. The file is read directly, BOTH sides of every entry: a
+ * `git log -g` walk lists only each entry's new value, and after an
+ * expiry a commit can survive only as some entry's old one. The whole
+ * reflog, in batches; objects git has already collected are skipped
+ * (--ignore-missing); a check that cannot finish refuses rather than
+ * guessing. Null when nothing would be lost.
  */
-function commitsOnlyHere(gitCwd: string, reflogRef: string, extra: string[]): string | null {
-  const reflog = git(["-C", gitCwd, "log", "-g", "--format=%H", reflogRef]);
-  if (reflog.code !== 0 && !/does not have any commits|unknown revision|bad revision|no reflog/i.test(reflog.err)) {
-    return `could not read the worktree's reflog (${reflog.err || reflog.out}); pass force: true to remove it anyway`;
+function commitsOnlyHere(gitCwd: string, logFile: string, extra: string[]): string | null {
+  let text = "";
+  if (existsSync(logFile)) {
+    try { text = readFileSync(logFile, "utf-8"); } catch (e) {
+      return `could not read the worktree's reflog (${(e as Error).message}); pass force: true to remove it anyway`;
+    }
   }
-  const tips = [...new Set([...extra, ...(reflog.code === 0 ? reflog.out.split(/\r?\n/).filter(Boolean) : [])])];
+  const fromLog = text.split(/\r?\n/).flatMap((line) => line.split(" ").slice(0, 2))
+    .filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha));
+  const tips = [...new Set([...extra, ...fromLog])];
   for (let i = 0; i < tips.length; i += 400) {
-    const lost = git(["-C", gitCwd, "rev-list", "--max-count=1", ...tips.slice(i, i + 400), "--not", "--branches", "--tags"]);
+    const lost = git(["-C", gitCwd, "rev-list", "--ignore-missing", "--max-count=1", ...tips.slice(i, i + 400), "--not", "--branches", "--tags"]);
     if (lost.code !== 0) return `could not check whether the worktree's commits are on a branch (${lost.err}); pass force: true to remove it anyway`;
     if (lost.out !== "") {
       return `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag (made on a detached HEAD), so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
