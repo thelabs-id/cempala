@@ -55,6 +55,8 @@ interface Parent {
   agent_session_id: string | null;
   network_enforcement: string | null;
   read_only_enforcement: string | null;
+  policy_allow_network: number | null;
+  policy_read_only: number | null;
   worktree_path: string | null;
   worktree_branch: string | null;
   worktree_base: string | null;
@@ -77,6 +79,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
 
   const parent = db.get<Parent>(
     `SELECT id, status, assigned_to, cwd, output_file, agent_session_id, network_enforcement, read_only_enforcement,
+            policy_allow_network, policy_read_only,
             worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, worktree_removed_at,
             allowed_tools
        FROM tasks WHERE id = ?`, [input.task_id]);
@@ -156,9 +159,15 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   }
 
   // Never looser than the original. Its network and read-only state are
-  // read from what was recorded when it ran.
-  const parentAllowedNetwork = parent.network_enforcement === "allowed";
-  const parentReadOnly = parent.read_only_enforcement !== null;
+  // what it was GRANTED, recorded with its row — not what was enforced on
+  // its process, which is null when none started (a launch that threw)
+  // and would read as "no restrictions". Rows recorded before the policy
+  // columns existed always had enforcement written at launch, so they fall
+  // back to that, as before.
+  const parentAllowedNetwork = parent.policy_allow_network !== null
+    ? parent.policy_allow_network === 1 : parent.network_enforcement === "allowed";
+  const parentReadOnly = parent.policy_read_only !== null
+    ? parent.policy_read_only === 1 : parent.read_only_enforcement !== null;
   if (input.allow_network === true && !parentAllowedNetwork) {
     return {
       ok: false,

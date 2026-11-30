@@ -210,6 +210,13 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },
   { table: "tasks", column: "request_fingerprint", ddl: "ALTER TABLE tasks ADD COLUMN request_fingerprint TEXT" },
   { table: "tasks", column: "allowed_tools", ddl: "ALTER TABLE tasks ADD COLUMN allowed_tools TEXT" },
+  // The restrictions a run was GRANTED, recorded when it starts — distinct
+  // from network_enforcement / read_only_enforcement, which report what was
+  // applied to a process and are null when none started. continue_task reads
+  // a session's ceiling from these (falling back to the enforcement columns
+  // for rows recorded before they existed).
+  { table: "tasks", column: "policy_allow_network", ddl: "ALTER TABLE tasks ADD COLUMN policy_allow_network INTEGER" },
+  { table: "tasks", column: "policy_read_only", ddl: "ALTER TABLE tasks ADD COLUMN policy_read_only INTEGER" },
 ];
 
 /**
@@ -236,6 +243,26 @@ export const POST_MIGRATION_SQL = `
 -- Partial, so the many rows without a key are not constrained at all.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_request_key
   ON tasks(COALESCE(created_by, ''), request_key) WHERE request_key IS NOT NULL;
+
+-- Rows from builds that recorded a run's enforcement BEFORE spawning it: a
+-- launch that threw kept the planned value, claiming a sandbox around an
+-- agent that never started. Cleared where the row itself proves it: settled
+-- failed by the launcher's own spawn-failure record (possibly wrapped by a
+-- cancel) — its result text AND its exit code -1, which complete_task never
+-- writes, so an agent's own result that merely reads the same is left
+-- alone — with no pid ever published. started_at is kept: it records the
+-- attempt. The restrictions those values stood for are kept as the row's
+-- policy first (SQLite evaluates every SET expression on the old row), so
+-- a session's ceiling, and a keyed retry's defaults, read the same as they
+-- did before the upgrade. Idempotent, and cheap once nothing matches.
+UPDATE tasks
+   SET policy_allow_network = COALESCE(policy_allow_network, network_enforcement = 'allowed'),
+       policy_read_only = COALESCE(policy_read_only, read_only_enforcement IS NOT NULL),
+       network_enforcement = NULL, read_only_enforcement = NULL
+ WHERE status = 'failed' AND pid IS NULL AND exit_code = -1
+   AND (network_enforcement IS NOT NULL OR read_only_enforcement IS NOT NULL)
+   AND (result LIKE 'spawn failed: %'
+        OR result LIKE 'cancelled — output that arrived after the cancel request: spawn failed: %');
 
 CREATE TRIGGER IF NOT EXISTS tasks_cancel_request_wins
 AFTER UPDATE OF status ON tasks

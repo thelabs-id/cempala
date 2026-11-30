@@ -112,8 +112,13 @@ export type DispatchOutput =
   // rather than what its process did. Reporting 0 there would state an
   // observation nobody made — and the process may still exit non-zero
   // afterwards.
-  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
-  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
+  // `network_enforcement` is null on a completed or failed run only when no
+  // agent ever started for this row — the launch threw, or another path
+  // settled the row before the launch finished — since there was no process
+  // for any restriction to apply to. Reporting the planned value there
+  // claimed a sandbox around something that never ran.
+  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
+  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
   | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
   // `reason` distinguishes the two needs_approval cases so the calling
   // agent can present a useful message and a useful next step:
@@ -550,13 +555,19 @@ export async function dispatch(
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, allowed_tools)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        // A runnable row (`pending`) carries its grant from the start: it
+        // can be settled before the runner gets to write it (capture_failed),
+        // and it still carries its session id then — so without the grant a
+        // continuation of it would read "no limits". A row recorded with any
+        // other verdict was granted nothing.
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, allowed_tools, policy_allow_network, policy_read_only)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
          completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
          continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null,
          worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null, worktree?.gitDir ?? null,
-         Array.isArray(input.allowed_tools) ? JSON.stringify([...input.allowed_tools].sort()) : null],
+         Array.isArray(input.allowed_tools) ? JSON.stringify([...input.allowed_tools].sort()) : null,
+         status === "pending" ? (allowNetwork ? 1 : 0) : null, status === "pending" ? (readOnly ? 1 : 0) : null],
       );
       return true;
     } catch (err) {
@@ -715,10 +726,14 @@ export function requestedPath(cwd: string): string {
 export function readSettledRow(
   db: DB,
   taskId: string,
-  network_enforcement: NetworkEnforcement,
+  /**
+   * What this call's spawned agent runs under, for a row that lacks it —
+   * or null when this call started no agent, so nothing is claimed.
+   */
+  spawnedEnforcement: NetworkEnforcement | null,
 ): Result<DispatchOutput> {
-  const row = db.get<{ status: string; result: string | null; exit_code: number | null; read_only_enforcement: ReadOnlyEnforcement | null }>(
-    `SELECT status, result, exit_code, read_only_enforcement FROM tasks WHERE id = ?`, [taskId],
+  const row = db.get<{ status: string; result: string | null; exit_code: number | null; read_only_enforcement: ReadOnlyEnforcement | null; network_enforcement: NetworkEnforcement | null }>(
+    `SELECT status, result, exit_code, read_only_enforcement, network_enforcement FROM tasks WHERE id = ?`, [taskId],
   );
   if (!row) {
     return { ok: false, error: `task ${taskId} disappeared while it was being settled`, code: "not_found" };
@@ -733,18 +748,20 @@ export function readSettledRow(
       code: "invalid_state",
     };
   }
-  return {
-    ok: true,
-    data: {
-      status: row.status === "completed" ? "completed" : "failed",
-      result: row.result ?? "",
-      // As stored, NULL included. See the note on DispatchOutput.
-      exit_code: row.exit_code,
-      task_id: taskId,
-      network_enforcement,
-      ...(row.read_only_enforcement ? { read_only_enforcement: row.read_only_enforcement } : {}),
-    },
+  const common = {
+    result: row.result ?? "",
+    // As stored, NULL included. See the note on DispatchOutput.
+    exit_code: row.exit_code,
+    task_id: taskId,
+    ...(row.read_only_enforcement ? { read_only_enforcement: row.read_only_enforcement } : {}),
   };
+  // Enforcement as stored, too — written only with a pid, so null when no
+  // agent started for this row. The caller's own value fills in only when
+  // it did spawn one (its publish may have lost to another settle).
+  const network_enforcement = row.network_enforcement ?? spawnedEnforcement;
+  return row.status === "completed"
+    ? { ok: true, data: { status: "completed", ...common, network_enforcement } }
+    : { ok: true, data: { status: "failed", ...common, network_enforcement } };
 }
 
 /**
@@ -823,6 +840,15 @@ export type ExecutableVerdict =
 interface ExecutionPlan {
   /** Present only for a read-only run. */
   read_only_enforcement?: ReadOnlyEnforcement;
+  /**
+   * What this run is granted, recorded on the row when it starts
+   * (policy_allow_network / policy_read_only) — the ceiling a continuation
+   * of it may not loosen. Written by the runner rather than at insert, so a
+   * task recorded under one grant and started under another (a queued task
+   * claimed and run later) keeps the grant it actually ran with.
+   */
+  grantAllowNetwork: boolean;
+  grantReadOnly: boolean;
   taskId: string;
   validatedCwd: string;
   argv: string[];
@@ -973,6 +999,8 @@ export function classifyForExecution(
   }
 
   const plan: ExecutionPlan = {
+    grantAllowNetwork: p.allowNetwork,
+    grantReadOnly: p.readOnly === true,
     taskId: p.taskId,
     validatedCwd: p.validatedCwd,
     argv: [...resolved.argv],
@@ -1184,10 +1212,20 @@ async function runTaskRow(
   // write another connection could have changed it — starting anyway
   // would run in the approved directory while the audit row named a
   // different one.
+  // Enforcement is NOT written here. It describes a process, and none
+  // exists yet: written now, it was visible to check_task and to keyed
+  // retries during the launch, and it outlived a launch that never
+  // happened (a spawn that threw, a launcher that died before its pid was
+  // published, another path settling the row first). It is published with
+  // the pid, once the spawn has succeeded.
+  //
+  // The grant is, though: it is not a claim about a process but the limit
+  // this run — and any continuation of it — is held to, and it must be on
+  // the row even if the launch then throws.
   const started = db.run(
-    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, network_enforcement = ?, read_only_enforcement = ?
+    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, policy_allow_network = ?, policy_read_only = ?
       WHERE id = ? AND status = 'pending' AND cwd = ?`,
-    [startedAt, outFile, resolved.network_enforcement, readOnlyEnforcement, id, validatedCwd],
+    [startedAt, outFile, p.grantAllowNetwork ? 1 : 0, p.grantReadOnly ? 1 : 0, id, validatedCwd],
   );
   if (started.changes === 0) {
     const claimed = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
@@ -1215,6 +1253,11 @@ async function runTaskRow(
       // 'running' guard for the same reason as the branches below: this row
       // has been publicly visible since it was assigned, so it must not be
       // stamped over a terminal state somebody else already wrote.
+      //
+      // No enforcement is recorded: it is published only with a pid, and
+      // there is none. `started_at` stays — it records that this call
+      // attempted the launch, which is how create_task tells a failed
+      // delivery from one settled elsewhere.
       `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ?
         WHERE id = ? AND status = 'running'`,
       [`spawn failed: ${msg}`, -1, Date.now(), id],
@@ -1222,18 +1265,30 @@ async function runTaskRow(
     // Report what the row holds, whoever wrote it — including a cancel
     // requested meanwhile, which the trigger folds into this write.
     void failed;
-    return readSettledRow(db, id, resolved.network_enforcement);
+    return readSettledRow(db, id, null);
   }
   // Guarded on `running`: if this launch stalled long enough for another
   // server to judge the pid-less row dead and settle it, the row is no
   // longer ours to run — stop the agent we just started rather than let it
   // work against a closed task, and report the row as it stands.
+  // The enforcement goes with the pid: from here on there is a process it
+  // describes.
   const published = db.run(
-    `UPDATE tasks SET pid = ?, pid_is_agent = ? WHERE id = ? AND status = 'running'`,
-    [handle.pid, handle.pidIsAgent ? 1 : 0, id],
+    `UPDATE tasks SET pid = ?, pid_is_agent = ?, network_enforcement = ?, read_only_enforcement = ?
+      WHERE id = ? AND status = 'running'`,
+    [handle.pid, handle.pidIsAgent ? 1 : 0, resolved.network_enforcement, readOnlyEnforcement, id],
   );
   if (published.changes === 0) {
     void terminateTree(handle.pid, handle.pidIsAgent, { kind: "just_spawned", running: handle.running, taskId: id }).catch(() => {});
+    // The row was settled by someone else, but this launch did start an
+    // agent, and it ran under these restrictions until it was stopped.
+    // Recorded without touching the verdict — status and result stand —
+    // and only where no enforcement was recorded, so a reader of the row
+    // sees what this call's reply says.
+    db.run(
+      `UPDATE tasks SET network_enforcement = ?, read_only_enforcement = ?
+        WHERE id = ? AND pid IS NULL AND network_enforcement IS NULL AND read_only_enforcement IS NULL`,
+      [resolved.network_enforcement, readOnlyEnforcement, id]);
     return readSettledRow(db, id, resolved.network_enforcement);
   }
 
