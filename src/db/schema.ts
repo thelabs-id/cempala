@@ -107,6 +107,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   worktree_gitdir TEXT,
   -- Set when the worktree is removed (remove_worktree, or retention).
   worktree_removed_at INTEGER,
+  -- Windows: the real agent a .cmd launcher started, and its OS start time
+  -- (a token as in pid_start_token), recorded at launch while the launcher
+  -- still held it — so the agent can be identified after the launcher exits.
+  agent_pid INTEGER,
+  agent_pid_token TEXT,
   -- A removal in progress (a claim, see tools/worktree.ts). Recoverable: a
   -- claim older than a few minutes is a server that died mid-removal.
   worktree_removing_at INTEGER,
@@ -195,6 +200,8 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "worktree_gitdir", ddl: "ALTER TABLE tasks ADD COLUMN worktree_gitdir TEXT" },
   { table: "tasks", column: "worktree_removed_at", ddl: "ALTER TABLE tasks ADD COLUMN worktree_removed_at INTEGER" },
   { table: "tasks", column: "worktree_removing_at", ddl: "ALTER TABLE tasks ADD COLUMN worktree_removing_at INTEGER" },
+  { table: "tasks", column: "agent_pid", ddl: "ALTER TABLE tasks ADD COLUMN agent_pid INTEGER" },
+  { table: "tasks", column: "agent_pid_token", ddl: "ALTER TABLE tasks ADD COLUMN agent_pid_token TEXT" },
   { table: "tasks", column: "terminated_at", ddl: "ALTER TABLE tasks ADD COLUMN terminated_at INTEGER" },
   { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },

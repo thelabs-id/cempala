@@ -145,21 +145,30 @@ export function pruneOutputs(
   const days = opts.retentionDays ?? 0;
   if (days <= 0) return 0;
   const cutoff = now - days * 24 * 60 * 60 * 1000;
-  const rows = db.all<{ id: string; output_file: string; pid: number | null }>(
-    `SELECT id, output_file, pid FROM tasks
+  // A window of candidates, resumed where the last pass stopped: rows
+  // skipped below (still being written, a process still there, a file that
+  // would not delete) must never hold the scan in front of the rest, however
+  // many of them there are. At most SWEEP_BATCH are pruned per call; at the
+  // end of the table the cursor starts over.
+  const after = outputCursors.get(db) ?? { at: -1, id: "" };
+  const rows = db.all<{ id: string; output_file: string; pid: number | null; completed_at: number }>(
+    `SELECT id, output_file, pid, completed_at FROM tasks
       WHERE status IN ('completed', 'failed', 'rejected')
         AND completed_at IS NOT NULL AND completed_at < ?
         AND output_file IS NOT NULL
-      ORDER BY completed_at
+        AND (completed_at > ? OR (completed_at = ? AND id > ?))
+      ORDER BY completed_at, id
       LIMIT ?`,
-    // More candidates than the batch: rows skipped below (still being
-    // written, or a file that would not delete) must not stall the scan in
-    // front of older, inactive ones. At most SWEEP_BATCH are pruned per call.
-    [cutoff, SWEEP_BATCH * 40],
+    [cutoff, after.at, after.at, after.id, OUTPUT_WINDOW],
   );
+  setCursor(outputCursors, db, rows.length < OUTPUT_WINDOW ? null : { at: rows[rows.length - 1]!.completed_at, id: rows[rows.length - 1]!.id });
   let pruned = 0;
   for (const r of rows) {
-    if (pruned >= SWEEP_BATCH) break;
+    if (pruned >= SWEEP_BATCH) {
+      // Not looked at this time: resume from here, not after the window.
+      setCursor(outputCursors, db, previousOf(rows, r));
+      break;
+    }
     // A capture still being written belongs to a run that is not over — an
     // agent that outlived its launcher, or settled early and kept going —
     // and is the evidence liveness checks read. Left for a later pass.
@@ -184,11 +193,31 @@ export function pruneOutputs(
   return pruned;
 }
 
+/** Candidates read per output-retention pass (see pruneOutputs). */
+const OUTPUT_WINDOW = SWEEP_BATCH * 40;
+/**
+ * Where the next retention pass resumes, per database (a server has one;
+ * tests open many, and a cursor from one must not skip rows in another).
+ * Absent = from the start.
+ */
+const outputCursors = new WeakMap<DB, { at: number; id: string }>();
+const worktreeCursors = new WeakMap<DB, string>();
+function setCursor<T>(m: WeakMap<DB, T>, db: DB, v: T | null): void { if (v === null) m.delete(db); else m.set(db, v); }
+
+/** The cursor just before `r` in `rows`, so the next pass starts AT it. */
+function previousOf(rows: { id: string; completed_at: number }[], r: { id: string; completed_at: number }): { at: number; id: string } | null {
+  const i = rows.indexOf(r as (typeof rows)[number]);
+  return i <= 0 ? null : { at: rows[i - 1]!.completed_at, id: rows[i - 1]!.id };
+}
+
 function writtenRecently(files: string[], now: number): boolean {
   return files.some((f) => {
     try { return statSync(f).mtimeMs >= now - ACTIVITY_GRACE_MS; } catch { return false; }
   });
 }
+
+/** Candidates read per worktree-retention pass. */
+const WORKTREE_WINDOW = 500;
 
 /** Most worktrees one pass touches with git; the rest wait for the next. */
 const WORKTREE_BATCH = 5;
@@ -220,21 +249,28 @@ export async function pruneWorktrees(
   // One row per worktree: a continuation works in its parent's worktree, so
   // the worktree is idle only when ALL its tasks are finished, and old only
   // when the LAST of them is.
+  // Resumed where the last pass stopped (by path), like output retention:
+  // worktrees it keeps skipping can never hold back the ones after them.
   const rows = db.all<{ path: string; branch: string; repo: string | null; gitdir: string | null }>(
     `SELECT worktree_path AS path, max(worktree_branch) AS branch, max(worktree_repo) AS repo, max(worktree_gitdir) AS gitdir
        FROM tasks
-      WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL
+      WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL AND worktree_path > ?
       GROUP BY worktree_path
      HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running', 'needs_approval') THEN 1 ELSE 0 END) = 0
         AND max(coalesce(completed_at, created_at)) < ?
-      ORDER BY max(coalesce(completed_at, created_at))
-      LIMIT 5000`,
-    [cutoff],
+      ORDER BY worktree_path
+      LIMIT ?`,
+    [worktreeCursors.get(db) ?? "", cutoff, WORKTREE_WINDOW],
   );
+  setCursor(worktreeCursors, db, rows.length < WORKTREE_WINDOW ? null : rows[rows.length - 1]!.path);
   let removed = 0;
   let touched = 0;
-  for (const w of rows) {
-    if (touched >= WORKTREE_BATCH) break;
+  for (const [i, w] of rows.entries()) {
+    if (touched >= WORKTREE_BATCH) {
+      // Not looked at this time: the next pass starts AT this one.
+      setCursor(worktreeCursors, db, i > 0 ? rows[i - 1]!.path : null);
+      break;
+    }
     if ((skippedWorktrees.get(w.path) ?? 0) > now) continue;
     if (!isInside(w.path, opts.worktreesDir)) {
       // Not ours to delete: never touched, and not asked about again by

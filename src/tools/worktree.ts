@@ -22,7 +22,7 @@ import { ACTIVITY_GRACE_MS, assessTask } from "./task-liveness.ts";
 import type { DB } from "../db/client.ts";
 import { canonicalize, isInside } from "../security/paths.ts";
 import { basename, dirname, join, resolve } from "node:path";
-import { processStartTime, resolveExecutable, runMayBeGoing } from "../platform/spawn.ts";
+import { isAlive, processStartTime, resolveExecutable, runMayBeGoing } from "../platform/spawn.ts";
 
 export interface Worktree {
   /** The worktree's root directory. */
@@ -404,9 +404,9 @@ export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.
  * removes it only with force, as the caller's explicit decision.
  */
 export async function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): Promise<{ id: string; pid: number; certain: boolean } | undefined> {
-  const rows = db.all<{ id: string; pid: number; token: string | null; at: number; agent: number | null; out: string | null }>(
+  const rows = db.all<{ id: string; pid: number; token: string | null; at: number; agent: number | null; out: string | null; agentPid: number | null; agentToken: string | null }>(
     `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at,
-            pid_is_agent AS agent, output_file AS out
+            pid_is_agent AS agent, output_file AS out, agent_pid AS agentPid, agent_pid_token AS agentToken
        FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
   // Every row is looked at: an unconfirmed one must not hide a later row
   // whose process is certainly running (a continuation, say) — force may
@@ -428,7 +428,7 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // written within the activity grace means the agent may still be
       // working in the worktree.
       if (r.agent === 0) {
-        const gone = launcherGone(r, now);
+        const gone = await launcherGone(r, now);
         if (gone?.certain) return gone;
         unconfirmed ??= gone;
       }
@@ -443,7 +443,7 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // The pid now belongs to another process, so the recorded one is gone —
       // and a gone LAUNCHER still says nothing about the agent behind it.
       if (r.agent === 0) {
-        const gone = launcherGone(r, now);
+        const gone = await launcherGone(r, now);
         if (gone?.certain) return gone;
         unconfirmed ??= gone;
       }
@@ -461,7 +461,18 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
  * be. Still writing output: running. Output carrying its final verdict:
  * finished. Neither: unconfirmed.
  */
-function launcherGone(r: { id: string; pid: number; out: string | null }, now: number): { id: string; pid: number; certain: boolean } | undefined {
+async function launcherGone(
+  r: { id: string; pid: number; out: string | null; agentPid: number | null; agentToken: string | null }, now: number,
+): Promise<{ id: string; pid: number; certain: boolean } | undefined> {
+  // The agent itself was identified at launch (agentBehindLauncher): ask
+  // it directly. Running — the same process, by its start time — is
+  // certain; gone or replaced is certainly finished, however quiet it was.
+  if (r.agentPid !== null && r.agentToken) {
+    if (!isAlive(r.agentPid)) return undefined;
+    const started = await processStartTime(r.agentPid);
+    if (started === null || started.token === r.agentToken) return { id: r.id, pid: r.agentPid, certain: true };
+    return undefined;
+  }
   if (r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid, certain: true };
   const seen = assessTask({ pid: null, pidIsAgent: false, outputFile: r.out, now });
   return seen.state === "finished" ? undefined : { id: r.id, pid: r.pid, certain: false };
