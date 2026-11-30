@@ -557,3 +557,41 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 7", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 8", () => {
+  test("ignored files are seen even when the user's git hides untracked files", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      writeFileSync(join(repo, ".gitignore"), ".env\n");
+      git(repo, "add", "-A");
+      git(repo, "commit", "-q", "-m", "ignore .env");
+      git(repo, "config", "status.showUntrackedFiles", "no");
+      const wt = recorded(env, cfg, repo, "hidden00-task");
+      writeFileSync(join(wt.path, ".env"), "SECRET=only-copy");
+      expect(git(wt.path, "status", "--porcelain", "--ignored")).toBe(""); // what the setting does
+      const r = await removeTaskWorktree(env.db, { task_id: "hidden00-task" });
+      expect(!r.ok && r.code).toBe("ignored_files");
+      expect(existsSync(join(wt.path, ".env"))).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a dead launcher shim whose agent is still writing output keeps the worktree", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const out = join(repo, "..", "run.log");
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const wt = recorded(env, cfg, repo, "orphan00-task", Date.now() - 30 * day);
+      writeFileSync(out, "still working\n"); // written just now
+      // A pid that is certainly dead, recorded as a launcher (pid_is_agent = 0).
+      env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'orphan00-task'`, [out]);
+      const r = await removeTaskWorktree(env.db, { task_id: "orphan00-task", force: true });
+      expect(!r.ok && r.code).toBe("process_running");
+      expect(await pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 })).toBe(0);
+      expect(existsSync(wt.path)).toBe(true);
+      // The same row recorded as the agent itself: a dead agent pid is dead.
+      env.db.run(`UPDATE tasks SET pid_is_agent = 1 WHERE id = 'orphan00-task'`);
+      const gone = await removeTaskWorktree(env.db, { task_id: "orphan00-task", force: true });
+      if (!gone.ok) throw new Error(JSON.stringify(gone));
+    } finally { cleanup(); }
+  }));
+});

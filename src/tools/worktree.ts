@@ -17,7 +17,8 @@
 // pinning the repository, so a path with spaces or a hostile directory name
 // cannot change what runs.
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { ACTIVITY_GRACE_MS } from "./task-liveness.ts";
 import type { DB } from "../db/client.ts";
 import { canonicalize } from "../security/paths.ts";
 import { basename, dirname, join, resolve } from "node:path";
@@ -324,11 +325,20 @@ export function worktreeRemovalClaimed(db: DB, path: string, now: number = Date.
  * would block removal for no reason.
  */
 export async function worktreeLiveProcess(db: DB, path: string, now: number = Date.now()): Promise<{ id: string; pid: number } | undefined> {
-  const rows = db.all<{ id: string; pid: number; token: string | null; at: number }>(
-    `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at
+  const rows = db.all<{ id: string; pid: number; token: string | null; at: number; agent: number | null; out: string | null }>(
+    `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at,
+            pid_is_agent AS agent, output_file AS out
        FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
   for (const r of rows) {
-    if (!isAlive(r.pid)) continue;
+    if (!isAlive(r.pid)) {
+      // A dead LAUNCHER proves nothing: on Windows the recorded pid can be an
+      // npm .cmd shim the agent outlives. The same evidence task liveness
+      // uses (tools/task-liveness.ts) then decides — output still being
+      // written within the activity grace means the agent may still be
+      // working in the worktree.
+      if (r.agent === 0 && r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid };
+      continue;
+    }
     if (r.token) {
       // Identity recorded at launch: the same process only if it started at
       // the same moment. A pid now belonging to something else is no reason
@@ -342,6 +352,12 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
     if (r.at >= now - 60 * 60 * 1000) return { id: r.id, pid: r.pid };
   }
   return undefined;
+}
+
+function recentlyWritten(files: string[], now: number): boolean {
+  return files.some((f) => {
+    try { return statSync(f).mtimeMs >= now - ACTIVITY_GRACE_MS; } catch { return false; }
+  });
 }
 
 /** Whether any task in this worktree is still active. */
@@ -378,7 +394,9 @@ export function removeWorktree(
       // word, and an ignored file (a .env, a build output nobody committed)
       // can be the only copy of something. They are reported apart from
       // uncommitted changes, since they are usually regenerable.
-      const status = git(["-C", path, "status", "--porcelain", "--ignored"]);
+      // --untracked-files explicitly: a user's status.showUntrackedFiles=no
+      // would otherwise hide untracked and ignored files alike.
+      const status = git(["-C", path, "status", "--porcelain", "--ignored", "--untracked-files=normal"]);
       if (status.code !== 0) {
         return { ok: false, error: `could not read the worktree's status: ${status.err}`, code: "git_failed" };
       }
