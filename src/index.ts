@@ -371,10 +371,11 @@ const TOOL_DEFS = [
     },
     required: ["target_agent", "prompt", "cwd"],
   }),
-  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited.", {
+  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited. Every reply carries elapsed_ms and last_output_at (best-effort modification time of the agent's captured output; it can lag on Windows while the agent holds the file open), so a long run that is working can usually be told from one that has gone quiet; pass tail_lines to also see the last lines it wrote.", {
     type: "object",
     properties: {
       task_id: { type: "string" },
+      tail_lines: { type: ["number", "null"], description: "Opt-in: return the last N lines (max 50, at most 4000 characters per stream) of the agent's stdout and stderr as output_tail. Raw agent output, often its JSON event stream." },
       agent_id: { type: ["string", "null"], description: CALLER_ID_DESCRIPTION },
     },
     required: ["task_id"],

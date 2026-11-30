@@ -42,7 +42,7 @@ import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processSt
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
-import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint, keyedWorktree } from "./request-key.ts";
+import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, isActiveSessionCollision, requestFingerprint, keyedWorktree } from "./request-key.ts";
 import { commonGitDir, createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
@@ -493,7 +493,13 @@ export async function dispatch(
     }
   }
 
-  /** Insert the judged row. False when a concurrent retry with this key got there first. */
+  /**
+   * Set when an insert was refused because another run of the same agent
+   * session is already active (ACTIVE_SESSION_INDEX_SQL). Only a `pending`
+   * row can hit that — the index covers active statuses only.
+   */
+  let sessionTaken = false;
+  /** Insert the judged row. False when a concurrent retry with this key got there first, or the session is in use. */
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
@@ -508,8 +514,27 @@ export async function dispatch(
       return true;
     } catch (err) {
       if (isRequestKeyCollision(err)) return false;
+      if (continuation && isActiveSessionCollision(err)) { sessionTaken = true; return false; }
       throw err;
     }
+  };
+  // Another continuation of this session got its row in first — the read in
+  // continue_task cannot see a row inserted after it ran. A keyed retry
+  // racing its own first attempt can trip this index before the key's, so
+  // the key is consulted first: that retry is a duplicate, not a busy session.
+  const sessionBusy = (): Result<DispatchOutput | DispatchDuplicate> => {
+    const dup = answerDuplicate();
+    if (dup) return dup;
+    const busy = db.get<{ id: string; status: string }>(
+      `SELECT id, status FROM tasks WHERE agent_session_id = ? AND status IN ('pending', 'claimed', 'running') LIMIT 1`,
+      [continuation!.resumeSessionId]);
+    return {
+      ok: false,
+      error: busy
+        ? `task ${busy.id} is already ${busy.status} in this agent session; wait for it (check_task) and continue that one`
+        : "another run of this agent session started at the same moment; wait for it (check_task) and continue that one",
+      code: "session_busy",
+    };
   };
   // Lost the insert race to another server handling the same retry: the
   // index refused ours, so the other row is the task — answer with it.
@@ -590,7 +615,7 @@ export async function dispatch(
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) { await discardFresh(); return lostRace(); }
+  if (!record("pending", null, false)) { await discardFresh(); return sessionTaken ? sessionBusy() : lostRace(); }
   // A continuation into an existing worktree: now that this row exists (and
   // so counts as the worktree being in use), make sure no removal claimed
   // the worktree before it did — see claimWorktreeRemoval. Either the claim
@@ -1048,9 +1073,45 @@ async function runTaskRow(
   const readOnlyEnforcement = p.read_only_enforcement ?? null;
 
   // Make sure the output dir exists, then make the output file path.
+  //
+  // A synchronous dispatch's row must be settled if this fails. It is still
+  // `pending`, nothing sweeps a pending row (the reaper looks at `running`
+  // ones), and nobody else can see it to pick it up — so it would stay open
+  // indefinitely, and for a continuation hold its agent session busy until
+  // someone cancelled it by hand. Nothing started, so no enforcement is
+  // recorded and the caller gets an error, not a run result.
+  //
+  // A mailbox task is different: it was announced to its assignee, and
+  // left pending it can still be claimed and done by hand. Its delivery
+  // reports it queued, as before — so the error is rethrown for it.
   const outDir = p.outputDir;
-  if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
-  const outFile = makeOutputFile(outDir, id);
+  let outFile: string;
+  try {
+    if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
+    outFile = makeOutputFile(outDir, id);
+  } catch (err) {
+    const via = db.get<{ via: string }>(`SELECT via FROM tasks WHERE id = ?`, [id])?.via;
+    if (via !== "dispatch") throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    const why = `could not prepare the output capture in ${outDir}: ${msg}`;
+    const settled = db.run(
+      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ? WHERE id = ? AND status = 'pending'`,
+      [why, -1, Date.now(), id],
+    );
+    // Either way the agent never started, so the answer is the same error
+    // and never a run result: readSettledRow would report the PLANNED
+    // enforcement for a process that never existed. If something else (a
+    // cancel, say) settled the row first, say what it holds.
+    if (settled.changes === 0) {
+      const stored = db.get<{ status: string }>(`SELECT status FROM tasks WHERE id = ?`, [id]);
+      return {
+        ok: false,
+        error: `${why}; the agent was not started, and the task was already ${stored?.status ?? "gone"}`,
+        code: "capture_failed",
+      };
+    }
+    return { ok: false, error: `${why}; the agent was not started`, code: "capture_failed" };
+  }
 
   // Update row to 'running' BEFORE spawning, so an immediate check_task
   // can find it in the right state even if the spawn throws.

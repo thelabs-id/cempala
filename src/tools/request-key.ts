@@ -76,6 +76,16 @@ export function isRequestKeyCollision(err: unknown): boolean {
 }
 
 /**
+ * Whether an INSERT failed on the one-active-run-per-session index
+ * (ACTIVE_SESSION_INDEX_SQL): another continuation of the same agent session
+ * is already pending or running.
+ */
+export function isActiveSessionCollision(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /UNIQUE constraint failed/i.test(msg) && /agent_session_id|idx_tasks_active_session/i.test(msg);
+}
+
+/**
  * Why a retry is not the request originally recorded under its key, or null
  * when it is. A key reused for different work is a caller bug, and answering
  * it with the first task's result would answer a question never asked.

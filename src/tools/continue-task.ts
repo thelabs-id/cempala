@@ -121,6 +121,11 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   // and in a worktree two agents would edit the same tree. Continuation rows
   // carry the session id from the moment they are recorded, so an active one
   // is visible here before its agent has printed anything.
+  //
+  // This read is the fast, friendly answer, not the guarantee: dispatch
+  // inserts the new row later, after awaited work, so two calls can both
+  // pass it. The unique index ACTIVE_SESSION_INDEX_SQL refuses the second
+  // insert, and dispatch reports that as session_busy too.
   const busy = db.get<{ id: string; status: string }>(
     `SELECT id, status FROM tasks WHERE agent_session_id = ? AND status IN ('pending', 'claimed', 'running') LIMIT 1`,
     [sessionId]);
