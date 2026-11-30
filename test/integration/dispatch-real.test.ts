@@ -170,14 +170,15 @@ module.exports = { add, sub };
   test.skipIf(!OPENCODE_INTEGRATION_ENABLED)("OpenCode returns structured text through Cempala (allow_network=false)", async () => {
     const env = makeIntEnv();
     try {
+      // OpenCode's own configured model, like every other agent's. An
+      // explicit CEMPALA_OPENCODE_MODEL overrides it, for testing one model.
       const model = process.env.CEMPALA_OPENCODE_MODEL;
-      if (!model) {
-        throw new Error("set CEMPALA_OPENCODE_MODEL to a usable OpenCode model when enabling CEMPALA_OPENCODE_INTEGRATION=1");
+      if (model) {
+        env.cfg = {
+          ...env.cfg,
+          agents: { ...env.cfg.agents, opencode: { ...env.cfg.agents.opencode, model } },
+        };
       }
-      env.cfg = {
-        ...env.cfg,
-        agents: { ...env.cfg.agents, opencode: { ...env.cfg.agents.opencode, model } },
-      };
       const r = await dispatch(env.db, env.cfg, {
         target_agent: "opencode",
         prompt: "Reply with exactly CEMPALA_OPENCODE_OK. Do not edit files or use tools.",
