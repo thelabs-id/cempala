@@ -325,7 +325,9 @@ export function worktreeUnusable(
   try { link = lstatSync(path).isSymbolicLink(); } catch { /* treated as a link: unusable */ }
   // Containment through the one comparator (security/paths.ts), never a
   // hand-rolled prefix test.
-  if (link || !sameWorktree(path, row.worktree_gitdir) || !isInside(canonicalize(row.cwd), canonicalize(path))) {
+  let cwdIsDir = false;
+  try { cwdIsDir = statSync(row.cwd).isDirectory(); } catch { /* missing */ }
+  if (link || !cwdIsDir || !sameWorktree(path, row.worktree_gitdir) || !isInside(canonicalize(row.cwd), canonicalize(path))) {
     return { code: "worktree_escape", error: `${path} is no longer the worktree cempala made for this task, or ${row.cwd} is not inside it` };
   }
   return null;
@@ -356,7 +358,12 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
     // The recorded process, or (POSIX) anything still running in its
     // process group: an agent that exited after starting a background job
     // leaves that job working in the worktree.
-    if (!(await runMayBeGoing(r.pid))) {
+    const going = await runMayBeGoing(r.pid);
+    // The leader exited but its process group still runs (POSIX): that is
+    // this run's own group — a pid reused since would lead a group of its
+    // own only by making one — so it counts at any age, token or not.
+    if (going === "group") return { id: r.id, pid: r.pid };
+    if (going === null) {
       // A dead LAUNCHER proves nothing: on Windows the recorded pid can be an
       // npm .cmd shim the agent outlives. The same evidence task liveness
       // uses (tools/task-liveness.ts) then decides — output still being

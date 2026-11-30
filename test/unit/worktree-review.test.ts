@@ -12,7 +12,7 @@
 //   5. retention looks at a skipped worktree again later.
 
 import { describe, test, expect } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { withEnv, CAN_SYMLINK, outsideHomeDir } from "./_helpers.ts";
@@ -654,6 +654,67 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 9", () => {
       const fine = mk();
       const c3 = claimTask(env.db, { task_id: fine.task_id, agent_id: "someone" });
       if (!c3.ok) throw new Error(JSON.stringify(c3));
+    } finally { cleanup(); }
+  }));
+});
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 10", () => {
+  test.skipIf(process.platform === "win32")("POSIX: a surviving process group keeps the worktree at any age, with no start token", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    let leader = 0;
+    try {
+      const day = 24 * 60 * 60 * 1000;
+      const wt = recorded(env, cfg, repo, "pgroldx0-task", Date.now() - 30 * day);
+      const p = Bun.spawn({ cmd: ["sh", "-c", "sleep 30 & exit 0"], detached: true, stdout: "ignore", stderr: "ignore" });
+      leader = p.pid;
+      await p.exited;
+      env.db.run(`UPDATE tasks SET pid = ?, pid_is_agent = 1, pid_start_token = NULL WHERE id = 'pgroldx0-task'`, [leader]);
+      const r = await removeTaskWorktree(env.db, { task_id: "pgroldx0-task", force: true });
+      expect(!r.ok && r.code).toBe("process_running");
+      expect(await pruneWorktrees(env.db, { worktreesDir: worktreesDir(cfg), retentionDays: 14 })).toBe(0);
+      expect(existsSync(wt.path)).toBe(true);
+    } finally {
+      try { if (leader) process.kill(-leader, "SIGKILL"); } catch { /* gone */ }
+      cleanup();
+    }
+  }));
+
+  test("output retention scans past captures it has to skip, and retries a file that would not delete", withEnv(async (env) => {
+    const { cfg, cleanup } = setup(env.cfg);
+    try {
+      const outDir = cfg.server.output_dir;
+      mkdirSync(outDir, { recursive: true });
+      const day = 24 * 60 * 60 * 1000;
+      const now = Date.now();
+      // The 30 oldest rows' captures are still being written.
+      for (let i = 0; i < 30; i++) {
+        const f = join(outDir, `live-${i}.log`);
+        writeFileSync(f, "x");
+        env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file) VALUES (?, 'w', '/w', 'completed', 'dispatch', 0, ?, ?)`, [`live-${i}`, 1 + i, f]);
+      }
+      // Behind them, an inactive one, and one whose capture cannot be deleted.
+      const idle = join(outDir, "idle.log");
+      writeFileSync(idle, "x");
+      utimesSync(idle, new Date(now - 40 * day), new Date(now - 40 * day));
+      const stuck = join(outDir, "stuck.log");
+      mkdirSync(join(stuck, "inside"), { recursive: true }); // a non-empty directory: rmSync refuses it
+      utimesSync(stuck, new Date(now - 40 * day), new Date(now - 40 * day));
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file) VALUES ('idle', 'w', '/w', 'completed', 'dispatch', 0, 1000, ?)`, [idle]);
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, output_file) VALUES ('stuck', 'w', '/w', 'completed', 'dispatch', 0, 1001, ?)`, [stuck]);
+      expect(pruneOutputs(env.db, { outputDir: outDir, retentionDays: 1 }, now)).toBe(1);
+      expect(existsSync(idle)).toBe(false);
+      expect(env.db.get<{ f: string | null }>(`SELECT output_file AS f FROM tasks WHERE id = 'stuck'`)?.f).toBe(stuck);
+    } finally { cleanup(); }
+  }));
+
+  test("a queued isolated task whose run directory was deleted cannot be claimed", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "src"), deliver: false, isolation: "worktree" });
+      if (!r.ok || r.data.status !== "pending" || !r.data.worktree) throw new Error(JSON.stringify(r));
+      rmSync(join(r.data.worktree.path, "src"), { recursive: true, force: true });
+      const c = claimTask(env.db, { task_id: r.data.task_id, agent_id: "someone" });
+      expect(!c.ok && c.code).toBe("worktree_escape");
     } finally { cleanup(); }
   }));
 });

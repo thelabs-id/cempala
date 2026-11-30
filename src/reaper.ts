@@ -151,21 +151,28 @@ export function pruneOutputs(
         AND output_file IS NOT NULL
       ORDER BY completed_at
       LIMIT ?`,
-    [cutoff, SWEEP_BATCH],
+    // More candidates than the batch: rows skipped below (still being
+    // written, or a file that would not delete) must not stall the scan in
+    // front of older, inactive ones. At most SWEEP_BATCH are pruned per call.
+    [cutoff, SWEEP_BATCH * 40],
   );
   let pruned = 0;
   for (const r of rows) {
+    if (pruned >= SWEEP_BATCH) break;
     // A capture still being written belongs to a run that is not over — an
     // agent that outlived its launcher, or settled early and kept going —
     // and is the evidence liveness checks read. Left for a later pass.
     if (writtenRecently([r.output_file, `${r.output_file}.err`], now)) continue;
     if (isInside(r.output_file, opts.outputDir)) {
+      let allGone = true;
       for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {
-        try { rmSync(f, { force: true }); } catch { /* still open on Windows: next pass */ }
+        try { rmSync(f, { force: true }); } catch { allGone = false; }
       }
+      // Still open on Windows: keep the pointer, so a later pass retries.
+      if (!allGone) continue;
     }
-    // Cleared either way: a path outside the directory is not ours to
-    // delete, and a pruned one no longer names anything.
+    // Cleared once gone — or at once for a path outside the directory,
+    // which is not ours to delete.
     db.run(`UPDATE tasks SET output_file = NULL WHERE id = ? AND output_file = ?`, [r.id, r.output_file]);
     pruned++;
   }

@@ -628,13 +628,13 @@ async function macEnvironments(pidArg: string | null): Promise<Map<number, strin
  * root cannot be enumerated there; callers add their own evidence).
  * Unreadable membership counts as running — the conservative answer.
  */
-export async function runMayBeGoing(pid: number): Promise<boolean> {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (process.platform === "win32") return isAlive(pid);
-  if (isAlive(pid) && !(await isZombie(pid))) return true;
-  // Only ESRCH proves the group is gone; EPERM means it exists.
-  try { process.kill(-pid, 0); } catch (err) { if ((err as { code?: string }).code === "ESRCH") return false; }
-  return groupHasRunningMember(pid);
+export async function runMayBeGoing(pid: number): Promise<"process" | "group" | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "win32") return isAlive(pid) ? "process" : null;
+  if (isAlive(pid) && !(await isZombie(pid))) return "process";
+  // The leader is gone; its group may not be. Only ESRCH proves it is.
+  try { process.kill(-pid, 0); } catch (err) { if ((err as { code?: string }).code === "ESRCH") return null; }
+  return (await groupHasRunningMember(pid)) ? "group" : null;
 }
 
 /**
