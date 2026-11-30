@@ -220,6 +220,12 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   // What kind of task, when not a plain one: "review" (the review tool),
   // so check_task knows to parse a verdict out of its result.
   { table: "tasks", column: "task_kind", ddl: "ALTER TABLE tasks ADD COLUMN task_kind TEXT" },
+  // What the run cost as its agent reported it (JSON, see tools/usage.ts),
+  // recorded once the run has finished, so it outlives the capture.
+  { table: "tasks", column: "usage", ddl: "ALTER TABLE tasks ADD COLUMN usage TEXT" },
+  // Set while a launched process may exist that no pid on the row speaks
+  // for yet (tools/dispatch.ts): usage is not final while it is set.
+  { table: "tasks", column: "usage_pending", ddl: "ALTER TABLE tasks ADD COLUMN usage_pending INTEGER" },
 ];
 
 /**

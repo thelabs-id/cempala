@@ -26,6 +26,7 @@
 //          task_id, network_enforcement}. The process keeps running; only
 //          `check_task` can retrieve its eventual result.
 
+import { recordUsage, type TaskUsage } from "./usage.ts";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DB } from "../db/client.ts";
@@ -117,8 +118,10 @@ export type DispatchOutput =
   // settled the row before the launch finished — since there was no process
   // for any restriction to apply to. Reporting the planned value there
   // claimed a sandbox around something that never ran.
-  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
-  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
+  // `usage`: what the run cost as its agent reported it (tools/usage.ts);
+  // null when it reported nothing.
+  | { status: "completed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo; usage?: TaskUsage | null }
+  | { status: "failed"; result: string; exit_code: number | null; task_id: string; network_enforcement: NetworkEnforcement | null; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo; usage?: TaskUsage | null }
   | { status: "running"; task_id: string; network_enforcement: NetworkEnforcement; read_only_enforcement?: ReadOnlyEnforcement; worktree?: WorktreeInfo }
   // `reason` distinguishes the two needs_approval cases so the calling
   // agent can present a useful message and a useful next step:
@@ -744,6 +747,8 @@ export function readSettledRow(
    * or null when this call started no agent, so nothing is claimed.
    */
   spawnedEnforcement: NetworkEnforcement | null,
+  /** False when a child of this call may still be writing the capture (see the lost publish). */
+  opts: { collectUsage?: boolean } = {},
 ): Result<DispatchOutput> {
   const row = db.get<{ status: string; result: string | null; exit_code: number | null; read_only_enforcement: ReadOnlyEnforcement | null; network_enforcement: NetworkEnforcement | null }>(
     `SELECT status, result, exit_code, read_only_enforcement, network_enforcement FROM tasks WHERE id = ?`, [taskId],
@@ -772,9 +777,10 @@ export function readSettledRow(
   // agent started for this row. The caller's own value fills in only when
   // it did spawn one (its publish may have lost to another settle).
   const network_enforcement = row.network_enforcement ?? spawnedEnforcement;
+  const usage = opts.collectUsage === false ? null : recordUsage(db, taskId);
   return row.status === "completed"
-    ? { ok: true, data: { status: "completed", ...common, network_enforcement } }
-    : { ok: true, data: { status: "failed", ...common, network_enforcement } };
+    ? { ok: true, data: { status: "completed", ...common, network_enforcement, usage } }
+    : { ok: true, data: { status: "failed", ...common, network_enforcement, usage } };
 }
 
 /**
@@ -1247,7 +1253,12 @@ async function runTaskRow(
   // this run — and any continuation of it — is held to, and it must be on
   // the row even if the launch then throws.
   const started = db.run(
-    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, policy_allow_network = ?, policy_read_only = ?
+    // usage_pending: a process is about to exist that no pid on the row
+    // speaks for yet. Until the pid is published (or the launch is known to
+    // have failed, or its process to be stopped), a usage collector must not
+    // take this row's capture as final — another path can settle the row in
+    // between (tools/usage.ts).
+    `UPDATE tasks SET status = 'running', started_at = ?, output_file = ?, policy_allow_network = ?, policy_read_only = ?, usage_pending = 1
       WHERE id = ? AND status = 'pending' AND cwd = ?`,
     [startedAt, outFile, p.grantAllowNetwork ? 1 : 0, p.grantReadOnly ? 1 : 0, id, validatedCwd],
   );
@@ -1286,6 +1297,8 @@ async function runTaskRow(
         WHERE id = ? AND status = 'running'`,
       [`spawn failed: ${msg}`, -1, Date.now(), id],
     );
+    // No process exists: nothing can write the capture.
+    db.run(`UPDATE tasks SET usage_pending = NULL WHERE id = ?`, [id]);
     // Report what the row holds, whoever wrote it — including a cancel
     // requested meanwhile, which the trigger folds into this write.
     void failed;
@@ -1298,12 +1311,28 @@ async function runTaskRow(
   // The enforcement goes with the pid: from here on there is a process it
   // describes.
   const published = db.run(
-    `UPDATE tasks SET pid = ?, pid_is_agent = ?, network_enforcement = ?, read_only_enforcement = ?
+    `UPDATE tasks SET pid = ?, pid_is_agent = ?, network_enforcement = ?, read_only_enforcement = ?, usage_pending = NULL
       WHERE id = ? AND status = 'running'`,
     [handle.pid, handle.pidIsAgent ? 1 : 0, resolved.network_enforcement, readOnlyEnforcement, id],
   );
   if (published.changes === 0) {
-    void terminateTree(handle.pid, handle.pidIsAgent, { kind: "just_spawned", running: handle.running, taskId: id }).catch(() => {});
+    // Its usage is collected once it has been stopped, not now: the row has
+    // no pid of ours on it, so a collection while this child still writes
+    // its capture would look final and be stored too early.
+    // usage_pending stays set on the row meanwhile, so no other collector
+    // (check_task, the sweep) can finalise it either. Cleared only when the
+    // stop is confirmed; an unconfirmed one (a Windows launcher gone, its
+    // agent unreachable) leaves it set, and the capture then counts as final
+    // only after a day of quiet, as for any run known only by its launcher.
+    void terminateTree(handle.pid, handle.pidIsAgent, { kind: "just_spawned", running: handle.running, taskId: id })
+      .catch(() => ({ confirmed: false, detail: "" }))
+      .then(async (outcome) => {
+        if (!outcome.confirmed) return;
+        await handle.exited.catch(() => -1);
+        db.run(`UPDATE tasks SET usage_pending = NULL WHERE id = ?`, [id]);
+        recordUsage(db, id);
+      })
+      .catch(() => { /* housekeeping */ });
     // The row was settled by someone else, but this launch did start an
     // agent, and it ran under these restrictions until it was stopped.
     // Recorded without touching the verdict — status and result stand —
@@ -1313,7 +1342,7 @@ async function runTaskRow(
       `UPDATE tasks SET network_enforcement = ?, read_only_enforcement = ?
         WHERE id = ? AND pid IS NULL AND network_enforcement IS NULL AND read_only_enforcement IS NULL`,
       [resolved.network_enforcement, readOnlyEnforcement, id]);
-    return readSettledRow(db, id, resolved.network_enforcement);
+    return readSettledRow(db, id, resolved.network_enforcement, { collectUsage: false });
   }
 
   // FR-15: the caller's wait budget starts NOW, at launch. The identity
@@ -1491,6 +1520,9 @@ function scheduleBackgroundReconcile(
           WHERE id = ? AND status = 'running'`,
         [finalStatus, resultText, exitCode, Date.now(), taskId],
       );
+      // Recorded now, while the capture is certainly on disk, so a run
+      // nobody collects still shows its cost in list_tasks.
+      recordUsage(db, taskId);
     } catch {
       // Swallow — a background update that fails shouldn't bubble up.
     }
@@ -1567,6 +1599,7 @@ function watchOrphanedRun(
             WHERE id = ? AND status = 'running'`,
           [ok ? "completed" : "failed", resultText, exitCode, Date.now(), taskId],
         );
+        recordUsage(db, taskId);
         return;
       }
 
