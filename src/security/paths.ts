@@ -22,7 +22,7 @@ import { ensureAbsolute, expandHome } from "../platform/paths.ts";
  *      `<cwd>/~/.ssh` after ensureAbsolute, which the trust boundary
  *      then fails to match against the `.ssh` denylist root.)
  *   2. absolute (no leading `~`)
- *   3. symlink-resolved (realpath)
+ *   3. symlink-resolved (realpath) — on Windows also 8.3-expanded (realpathOf)
  *   4. `.`/`..` collapsed (normalize)
  *   5. separators normalized to platform's
  *   6. on Windows only: case-folded and drive-letter uppercased
@@ -53,7 +53,7 @@ export function canonicalize(p: string): string {
   let resolved: string;
   if (exists(head)) {
     try {
-      resolved = realpathSync(head);
+      resolved = realpathOf(head);
     } catch {
       resolved = normalize(head);
     }
@@ -133,6 +133,29 @@ export function isStrictAncestorOf(X: string, Y: string): boolean {
   const cy = canonicalize(Y);
   if (cx === cy) return false; // not strict
   return isInside(cy, cx);
+}
+
+/**
+ * Resolve an existing path to the one name the OS gives it.
+ *
+ * On Windows that has to be the OS's own resolution (`realpathSync.native`,
+ * GetFinalPathNameByHandle): the JavaScript walk resolves symlinks but keeps
+ * an 8.3 short name as written, and every directory with a long name can
+ * have one — `.ssh` is `SSH~1`, `.aws` is `AWS~1`. Unexpanded, a cwd of
+ * `C:\Users\me\SSH~1` was not a denylist hit and an agent could be started
+ * with write access inside ~/.ssh (measured on 0.7.0). It is the same class
+ * of alias as a symlink (AC-12), and is resolved for the same reason.
+ * Consequences of resolving like the OS: a `subst` or mapped drive resolves
+ * to what it points at — on both sides of every comparison, since all of
+ * them come through here.
+ *
+ * POSIX keeps the JavaScript walk it always used.
+ */
+function realpathOf(p: string): string {
+  if (platform === "win32") {
+    try { return realpathSync.native(p); } catch { /* fall back to the walk */ }
+  }
+  return realpathSync(p);
 }
 
 function exists(p: string): boolean {

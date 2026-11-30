@@ -9,7 +9,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withEnv } from "./_helpers.ts";
+import { withEnv, exitedOrZombie } from "./_helpers.ts";
 import { openDatabase, openDatabaseReadOnly } from "../../src/db/client.ts";
 import { cancelTask } from "../../src/tools/cancel-task.ts";
 import { checkTask } from "../../src/tools/check-task.ts";
@@ -46,20 +46,6 @@ function cfgWith(base: AppConfig, script: string): AppConfig {
   return { ...base, trust: { ...base.trust, home_root: root }, agents: { codex: agent, claude: agent, antigravity: agent, opencode: agent } };
 }
 
-/** Exited, or a zombie awaiting reaping — either way no longer running. */
-async function exitedOrZombie(pid: number): Promise<boolean> {
-  if (!isAlive(pid)) return true;
-  if (process.platform === "linux") {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
-      return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
-    } catch { return true; }
-  }
-  const p = Bun.spawn({ cmd: ["ps", "-o", "state=", "-p", String(pid)], stdout: "pipe" });
-  const state = (await new Response(p.stdout).text()).trim();
-  // No row: reaped between the two probes — exited.
-  return state === "" ? true : state.startsWith("Z");
-}
 
 function insertRow(db: DB, id: string, fields: Record<string, unknown>) {
   const cols = { id, description: "work", cwd: "/w", via: "dispatch", created_at: Date.now(), status: "pending", ...fields };

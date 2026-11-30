@@ -71,9 +71,8 @@ describe("cancel_task", () => {
 
     const r = await cancelTask(env.db, { task_id: d.data.task_id, agent_id: "claude" });
     if (!r.ok) throw new Error(JSON.stringify(r));
-    expect(r.data.cancelled).toBe(true);
-    expect(r.data.status).toBe("failed");
-    expect(r.data.terminated).toBe(true);
+    // One assertion on the object, so a failure shows the detail saying why.
+    expect(r.data).toMatchObject({ cancelled: true, status: "failed", terminated: true });
     // The killed process is this test's own child: until the runtime reaps
     // it, it is a zombie, which still answers kill(pid, 0). It has exited
     // (terminated: true above says so); give the reaping a moment.

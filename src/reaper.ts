@@ -16,11 +16,13 @@
 // sweep only ran inside check_task, AC-6 would pass even with no reaper
 // at all (FR-7 reconciles that one task on its own).
 
-import { rmSync } from "node:fs";
+import { rmSync, statSync } from "node:fs";
 import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
+import { pidOrGroupExists } from "./platform/spawn.ts";
 import { assessTask, ACTIVITY_GRACE_MS } from "./tools/task-liveness.ts";
 import { reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./tools/agent-output.ts";
+import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeLiveProcess } from "./tools/worktree.ts";
 
 // FR-17's 30-minute window. Derived from the liveness module's activity grace
 // rather than restated, so the age cutoff here and the "has it gone quiet"
@@ -143,26 +145,131 @@ export function pruneOutputs(
   const days = opts.retentionDays ?? 0;
   if (days <= 0) return 0;
   const cutoff = now - days * 24 * 60 * 60 * 1000;
-  const rows = db.all<{ id: string; output_file: string }>(
-    `SELECT id, output_file FROM tasks
+  const rows = db.all<{ id: string; output_file: string; pid: number | null }>(
+    `SELECT id, output_file, pid FROM tasks
       WHERE status IN ('completed', 'failed', 'rejected')
         AND completed_at IS NOT NULL AND completed_at < ?
         AND output_file IS NOT NULL
       ORDER BY completed_at
       LIMIT ?`,
-    [cutoff, SWEEP_BATCH],
+    // More candidates than the batch: rows skipped below (still being
+    // written, or a file that would not delete) must not stall the scan in
+    // front of older, inactive ones. At most SWEEP_BATCH are pruned per call.
+    [cutoff, SWEEP_BATCH * 40],
   );
   let pruned = 0;
   for (const r of rows) {
+    if (pruned >= SWEEP_BATCH) break;
+    // A capture still being written belongs to a run that is not over — an
+    // agent that outlived its launcher, or settled early and kept going —
+    // and is the evidence liveness checks read. Left for a later pass.
+    if (writtenRecently([r.output_file, `${r.output_file}.err`], now)) continue;
+    // Quiet is not over: a settled task whose process (or POSIX group) still
+    // exists can resume writing into a capture that was unlinked under it.
+    // Coarse on purpose — a reused pid only delays the prune.
+    if (r.pid !== null && pidOrGroupExists(r.pid)) continue;
     if (isInside(r.output_file, opts.outputDir)) {
+      let allGone = true;
       for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {
-        try { rmSync(f, { force: true }); } catch { /* still open on Windows: next pass */ }
+        try { rmSync(f, { force: true }); } catch { allGone = false; }
       }
+      // Still open on Windows: keep the pointer, so a later pass retries.
+      if (!allGone) continue;
     }
-    // Cleared either way: a path outside the directory is not ours to
-    // delete, and a pruned one no longer names anything.
+    // Cleared once gone — or at once for a path outside the directory,
+    // which is not ours to delete.
     db.run(`UPDATE tasks SET output_file = NULL WHERE id = ? AND output_file = ?`, [r.id, r.output_file]);
     pruned++;
   }
   return pruned;
+}
+
+function writtenRecently(files: string[], now: number): boolean {
+  return files.some((f) => {
+    try { return statSync(f).mtimeMs >= now - ACTIVITY_GRACE_MS; } catch { return false; }
+  });
+}
+
+/** Most worktrees one pass touches with git; the rest wait for the next. */
+const WORKTREE_BATCH = 5;
+/**
+ * Worktrees this process found it could not remove (dirty, unreferenced
+ * commits, git refused), and when to look again. Re-asked after a while
+ * rather than never: a worktree gets committed and becomes clean.
+ */
+const skippedWorktrees = new Map<string, number>();
+const SKIP_RETRY_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Opt-in worktree retention (`[server].worktree_retention_days`): remove the
+ * git worktree of an isolated task once every task recorded in it finished
+ * more than that many days ago. Never loses work: a worktree with
+ * uncommitted changes is skipped (left for remove_worktree), the branch is
+ * always kept, and only paths inside cempala's own worktrees directory are
+ * touched — `worktree_path` comes from the database and is not trusted to
+ * point anywhere else. Returns the number of worktrees marked removed.
+ */
+export async function pruneWorktrees(
+  db: DB,
+  opts: { worktreesDir: string; retentionDays: number | undefined },
+  now: number = Date.now(),
+): Promise<number> {
+  const days = opts.retentionDays ?? 0;
+  if (days <= 0) return 0;
+  const cutoff = now - days * 24 * 60 * 60 * 1000;
+  // One row per worktree: a continuation works in its parent's worktree, so
+  // the worktree is idle only when ALL its tasks are finished, and old only
+  // when the LAST of them is.
+  const rows = db.all<{ path: string; branch: string; repo: string | null; gitdir: string | null }>(
+    `SELECT worktree_path AS path, max(worktree_branch) AS branch, max(worktree_repo) AS repo, max(worktree_gitdir) AS gitdir
+       FROM tasks
+      WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL
+      GROUP BY worktree_path
+     HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running', 'needs_approval') THEN 1 ELSE 0 END) = 0
+        AND max(coalesce(completed_at, created_at)) < ?
+      ORDER BY max(coalesce(completed_at, created_at))
+      LIMIT 5000`,
+    [cutoff],
+  );
+  let removed = 0;
+  let touched = 0;
+  for (const w of rows) {
+    if (touched >= WORKTREE_BATCH) break;
+    if ((skippedWorktrees.get(w.path) ?? 0) > now) continue;
+    if (!isInside(w.path, opts.worktreesDir)) {
+      // Not ours to delete: never touched, and not asked about again by
+      // this process. (Not marked removed — it is not.)
+      skippedWorktrees.set(w.path, Number.MAX_SAFE_INTEGER);
+      continue;
+    }
+    // Claimed in the database first: a continuation that started on another
+    // server since the query above makes the claim fail, and is left alone.
+    const at = Date.now();
+    if (claimWorktreeRemoval(db, w.path, at, { idleBefore: cutoff }) !== "claimed") continue;
+    touched++;
+    // A settled task's agent can still be running there (it called
+    // complete_task and kept going). Never remove under a live process.
+    if (await worktreeLiveProcess(db, w.path, now)) {
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
+      continue;
+    }
+    const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false, gitDir: w.gitdir });
+    if (!out.ok) {
+      // Dirty, unreferenced commits, or git refused: someone's work, or
+      // something to look at by hand. Released, and asked again later.
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
+      continue;
+    }
+    if (!finishWorktreeRemoval(db, w.path, Date.now())) {
+      // Still on disk after git said it removed it: release, look again later.
+      releaseWorktreeClaim(db, w.path, at);
+      skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
+      continue;
+    }
+    skippedWorktrees.delete(w.path);
+    removed++;
+  }
+  return removed;
 }

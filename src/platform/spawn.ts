@@ -468,6 +468,11 @@ export async function terminateTree(
     if (problem) return { confirmed: false, detail: problem };
     const p = spawn({ cmd: ["taskkill", "/PID", String(pid), "/T", "/F"], stdout: "pipe", stderr: "pipe" });
     const code = await p.exited;
+    // taskkill returns once termination has STARTED: TerminateProcess is
+    // asynchronous, and on a loaded machine the process can still answer for
+    // a moment. Checking at once reported a successful kill as unconfirmed
+    // (seen on a Windows CI runner), so give it a bounded moment to go.
+    if (code === 0) for (let i = 0; i < 30 && isAlive(pid); i++) await Bun.sleep(100);
     if (code !== 0 || isAlive(pid)) {
       const err = (await new Response(p.stderr).text()).trim();
       return { confirmed: false, detail: `taskkill could not stop pid ${pid}${err ? `: ${err}` : ""}` };
@@ -613,6 +618,35 @@ async function macEnvironments(pidArg: string | null): Promise<Map<number, strin
     out.set(pid, full.slice(cmd.length).trim().split(/\s+/).filter(Boolean));
   }
   return out;
+}
+
+/**
+ * Synchronous and coarse: whether `pid`, or (POSIX) a process group it led,
+ * still exists at all — zombies and reused pids included. For callers that
+ * only need to hold off when in doubt, such as output retention.
+ */
+export function pidOrGroupExists(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (isAlive(pid)) return true;
+  if (process.platform === "win32") return false;
+  try { process.kill(-pid, 0); return true; } catch (err) { return (err as { code?: string }).code !== "ESRCH"; }
+}
+
+/**
+ * Whether the run started as `pid` may still be going — WITHOUT signalling
+ * anything. On POSIX the child was the leader of its own process group, and
+ * a leader that exited can leave a background child working in the group:
+ * that counts. On Windows it is the process itself (a live tree under a dead
+ * root cannot be enumerated there; callers add their own evidence).
+ * Unreadable membership counts as running — the conservative answer.
+ */
+export async function runMayBeGoing(pid: number): Promise<"process" | "group" | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "win32") return isAlive(pid) ? "process" : null;
+  if (isAlive(pid) && !(await isZombie(pid))) return "process";
+  // The leader is gone; its group may not be. Only ESRCH proves it is.
+  try { process.kill(-pid, 0); } catch (err) { if ((err as { code?: string }).code === "ESRCH") return null; }
+  return (await groupHasRunningMember(pid)) ? "group" : null;
 }
 
 /**

@@ -5,7 +5,7 @@
 // output retention — opt-in — deletes only what it owns.
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withEnv } from "./_helpers.ts";
@@ -88,10 +88,16 @@ describe("output retention (opt-in)", () => {
   const DAY = 24 * 60 * 60 * 1000;
   const NOW = 100 * DAY;
 
-  function capture(name: string): string {
+  /**
+   * A capture last written `age` before NOW. Retention never deletes a
+   * capture still being written, so the files carry an mtime on the same
+   * clock as NOW, not the real one.
+   */
+  function capture(name: string, age: number = 40 * DAY): string {
     const f = join(dir, "outputs", name);
     mkdirSync(join(dir, "outputs"), { recursive: true });
-    for (const suffix of ["", ".err", ".in"]) writeFileSync(f + suffix, "data");
+    const at = new Date(NOW - age);
+    for (const suffix of ["", ".err", ".in"]) { writeFileSync(f + suffix, "data"); utimesSync(f + suffix, at, at); }
     return f;
   }
 
@@ -128,13 +134,16 @@ describe("output retention (opt-in)", () => {
   }));
 
   test("a retention that is not a whole number of days is rejected at load", () => {
-    for (const bad of ["-1", "1.5", "\"30\""]) {
-      const p = join(dir, `cfg-${Math.random().toString(36).slice(2)}.toml`);
-      writeFileSync(p, `[server]\noutput_retention_days = ${bad}\n`);
-      expect(() => loadConfig(p)).toThrow(/output_retention_days/);
+    for (const key of ["output_retention_days", "worktree_retention_days"]) {
+      for (const bad of ["-1", "1.5", "\"30\""]) {
+        const p = join(dir, `cfg-${Math.random().toString(36).slice(2)}.toml`);
+        writeFileSync(p, `[server]\n${key} = ${bad}\n`);
+        expect(() => loadConfig(p)).toThrow(new RegExp(key));
+      }
     }
     const ok = join(dir, "ok.toml");
-    writeFileSync(ok, `[server]\noutput_retention_days = 30\n`);
+    writeFileSync(ok, `[server]\noutput_retention_days = 30\nworktree_retention_days = 14\n`);
     expect(loadConfig(ok).server.output_retention_days).toBe(30);
+    expect(loadConfig(ok).server.worktree_retention_days).toBe(14);
   });
 });

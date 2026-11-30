@@ -301,6 +301,21 @@ export async function runDoctor(opts: { probe: boolean; self: string; version: s
           // Not a failure: the server migrates on its next start. Reported
           // so a shared database an older build created is visible as such.
           : { level: "info", area: "database", message: `${cfg.server.db_path} — schema predates this build (missing ${missing.map((m) => m.column).join(", ")}); upgraded automatically on next start` });
+        // Worktrees left behind by isolated tasks: not a problem, but they
+        // accumulate unless removed or given a retention.
+        if (cols("tasks").includes("worktree_removed_at")) {
+          // Only those still on disk: one deleted by hand is not "held".
+          const held = (db.prepare(`SELECT DISTINCT worktree_path AS p FROM tasks WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL`).all() as { p: string }[])
+            .filter((r) => existsSync(r.p)).length;
+          if (held > 0) {
+            checks.push({
+              level: "info", area: "worktrees",
+              message: `${held} worktree(s) from isolated tasks are still on disk` +
+                (cfg.server.worktree_retention_days ? ` (clean ones are removed ${cfg.server.worktree_retention_days} day(s) after their tasks finish)` : ""),
+              ...(cfg.server.worktree_retention_days ? {} : { fix: "remove_worktree removes one; [server].worktree_retention_days removes clean ones automatically (branches are kept)" }),
+            });
+          }
+        }
       } finally {
         db.close();
       }

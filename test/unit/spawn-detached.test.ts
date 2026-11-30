@@ -20,6 +20,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isAlive, shouldDetach, spawnDetached } from "../../src/platform/spawn.ts";
+import { exitedOrZombie } from "./_helpers.ts";
 
 const IS_WINDOWS = process.platform === "win32";
 
@@ -84,7 +85,7 @@ describe("spawnDetached", () => {
 
       expect(existsSync(marker)).toBe(true);
       expect(await Bun.file(marker).text()).toBe("child-completed");
-      expect(isAlive(pid)).toBe(false);
+      expect(await exitedOrZombie(pid)).toBe(true);
     },
     20_000,
   );

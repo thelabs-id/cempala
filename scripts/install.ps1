@@ -20,28 +20,28 @@ $ErrorActionPreference = "Stop"
 
 # --- 1. Detect architecture ---
 #
-# ARM64 deliberately maps to the x64 asset. A native windows-arm64 binary
-# builds fine, but a target is not a release artifact
-# until it has been smoke-tested on matching hardware, and that has not
-# happened yet -- so it is not published. Windows on ARM runs x64 binaries
-# under emulation, so pointing ARM64 machines at the verified x64 build gives
-# them something that actually works, instead of a 404 for an asset that does
-# not exist. Give ARM64 its own line here the moment a native build is
-# published and tested.
-switch ($env:PROCESSOR_ARCHITECTURE) {
+# Windows on ARM gets the native windows-arm64 build: it is smoke-tested on
+# a real windows-11-arm runner in CI, like every other installer-selected
+# asset.
+#
+# The OS architecture is asked for, not the shell's: an x64 PowerShell
+# running under emulation on an ARM64 machine reports PROCESSOR_ARCHITECTURE
+# = AMD64. That would only mean the (working, emulated) x64 build, so when
+# the OS cannot be asked the environment variable is the fallback.
+$osArch = $null
+try { $osArch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture } catch { }
+if (-not $osArch) { $osArch = $env:PROCESSOR_ARCHITECTURE }
+switch ($osArch) {
+  "X64"    { $arch = "x64"; break }
   "AMD64"  { $arch = "x64"; break }
-  "ARM64"  { $arch = "x64"; $emulated = $true; break }
+  "Arm64"  { $arch = "arm64"; break }
   default {
-    Write-Error "error: unsupported architecture: $env:PROCESSOR_ARCHITECTURE"
+    Write-Error "error: unsupported architecture: $osArch"
     exit 1
   }
 }
 $asset = "cempala-windows-${arch}.exe"
-if ($emulated) {
-  Write-Host "-> detected platform: windows-arm64; installing the x64 build (runs under emulation)"
-} else {
-  Write-Host "-> detected platform: windows-${arch}"
-}
+Write-Host "-> detected platform: windows-${arch}"
 
 # --- 2. Locate the GitHub release tag ---
 if (-not $env:CEMPALA_VERSION) { $env:CEMPALA_VERSION = "latest" }
@@ -56,13 +56,22 @@ $tmpdir = Join-Path $env:TEMP ("cempala-install-" + [Guid]::NewGuid().ToString("
 New-Item -ItemType Directory -Path $tmpdir -Force | Out-Null
 
 try {
+  # checksums.txt first: it lists what this release actually ships. Releases
+  # before v0.4.0 (reachable with CEMPALA_VERSION) have no native ARM64
+  # build, so an ARM64 machine pinned to one gets the x64 build instead,
+  # which Windows on ARM runs under emulation.
+  Invoke-WebRequest -Uri "${releaseUrl}/checksums.txt" -OutFile "${tmpdir}\checksums.txt" -UseBasicParsing
+  $checksumLines = Get-Content "${tmpdir}\checksums.txt"
+  if ($arch -eq "arm64" -and -not ($checksumLines | Where-Object { $_ -match "\s\*?cempala-windows-arm64\.exe$" })) {
+    $arch = "x64"
+    $asset = "cempala-windows-x64.exe"
+    Write-Host "-> $env:CEMPALA_VERSION has no native windows-arm64 build; installing the x64 build (runs under emulation)"
+  }
   Write-Host "-> downloading $asset ($env:CEMPALA_VERSION)"
   Invoke-WebRequest -Uri "${releaseUrl}/${asset}" -OutFile "${tmpdir}\${asset}" -UseBasicParsing
-  Invoke-WebRequest -Uri "${releaseUrl}/checksums.txt" -OutFile "${tmpdir}\checksums.txt" -UseBasicParsing
 
   # --- Verify the binary against checksums.txt BEFORE doing anything with it. ---
   Write-Host "-> verifying sha-256"
-  $checksumLines = Get-Content "${tmpdir}\checksums.txt"
   $expected = $null
   foreach ($line in $checksumLines) {
     if ($line -match "^[a-f0-9]+\s+\*?${asset}$") {

@@ -8,6 +8,7 @@
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
+import { worktreeUnusable } from "./worktree.ts";
 
 export interface ClaimTaskInput {
   task_id: string;
@@ -32,8 +33,9 @@ export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput
   if (!input.task_id || !input.agent_id) {
     return { ok: false, error: "task_id and agent_id are required", code: "invalid_input" };
   }
-  const row = db.get<{ id: string; status: string; description: string; cwd: string; created_by: string | null; assigned_to: string | null }>(
-    `SELECT id, status, description, cwd, created_by, assigned_to FROM tasks WHERE id = ?`, [input.task_id],
+  const row = db.get<{ id: string; status: string; description: string; cwd: string; created_by: string | null; assigned_to: string | null;
+                       worktree_path: string | null; worktree_gitdir: string | null }>(
+    `SELECT id, status, description, cwd, created_by, assigned_to, worktree_path, worktree_gitdir FROM tasks WHERE id = ?`, [input.task_id],
   );
   if (!row) {
     return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
@@ -57,6 +59,12 @@ export function claimTask(db: DB, input: ClaimTaskInput): Result<ClaimTaskOutput
       error: `task ${input.task_id} is assigned to '${row.assigned_to}'; only that agent can claim it`,
       code: "not_assignee",
     };
+  }
+  // An isolated task is worked in its worktree, so a claimant must not be
+  // handed a directory that is gone or no longer that worktree.
+  if (row.worktree_path) {
+    const bad = worktreeUnusable(db, { worktree_path: row.worktree_path, worktree_gitdir: row.worktree_gitdir, cwd: row.cwd });
+    if (bad) return { ok: false, error: `task ${input.task_id} cannot be claimed: ${bad.error}`, code: bad.code };
   }
   const now = Date.now();
   // Pre-seed the agent so the FK is always valid.

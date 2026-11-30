@@ -68,8 +68,8 @@ export function isRequestKeyCollision(err: unknown): boolean {
  * when it is. A key reused for different work is a caller bug, and answering
  * it with the first task's result would answer a question never asked.
  */
-export function keyMismatch(existing: KeyedTask, fingerprint: string): string | null {
-  return existing.request_fingerprint === fingerprint
+export function keyMismatch(existing: KeyedTask, fingerprint: string, alsoAccept: (string | null)[] = []): string | null {
+  return existing.request_fingerprint === fingerprint || alsoAccept.some((f) => f !== null && f === existing.request_fingerprint)
     ? null
     : `request_key is already used by task ${existing.task_id} for a different request`;
 }

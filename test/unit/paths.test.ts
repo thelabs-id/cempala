@@ -215,3 +215,37 @@ describe("security/denylist.ts — matchPathDenylist (AC-3, AC-10)", () => {
     }
   });
 });
+
+describe.skipIf(platform !== "win32")("security/paths.ts — Windows 8.3 short names are aliases, like symlinks", () => {
+  /** The 8.3 short form of an existing directory, as Windows reports it. */
+  function shortForm(p: string): string {
+    const r = Bun.spawnSync({
+      cmd: ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${p.replace(/'/g, "''")}').ShortPath`],
+      stdout: "pipe", stderr: "pipe",
+    });
+    return r.stdout.toString().trim();
+  }
+
+  test("a denylisted directory written in its short form is still a denylist hit", () => {
+    // Measured on 0.7.0: C:\Users\me\SSH~1 was NOT a hit, so an agent could
+    // be dispatched with write access inside ~/.ssh.
+    const base = mkdtempSync(join(tmpdir(), "cempala-83-"));
+    try {
+      const secrets = join(base, "secrets-with-a-long-name");
+      mkdirSync(secrets);
+      const short = shortForm(secrets);
+      if (!short || short.toLowerCase() === secrets.toLowerCase()) {
+        console.warn(`SKIP 8.3 test: this volume creates no short names (got ${JSON.stringify(short)})`);
+        return;
+      }
+      const denylist = effectivePathDenylist([secrets]);
+      expect(canonicalize(short)).toBe(canonicalize(secrets));
+      expect(matchPathDenylist(short, denylist)).not.toBeNull();
+      expect(matchPathDenylist(join(short, "id_rsa"), denylist)).not.toBeNull();
+      expect(isInside(canonicalize(join(short, "x")), canonicalize(secrets))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

@@ -21,7 +21,7 @@ import { checkMessages } from "./tools/check-messages.ts";
 import { createTask } from "./tools/create-task.ts";
 import { claimTask } from "./tools/claim-task.ts";
 import { completeTask } from "./tools/complete-task.ts";
-import { dispatch } from "./tools/dispatch.ts";
+import { dispatch, worktreesDir } from "./tools/dispatch.ts";
 import { checkTask } from "./tools/check-task.ts";
 import { listTasks } from "./tools/list-tasks.ts";
 import { cancelTask } from "./tools/cancel-task.ts";
@@ -29,7 +29,10 @@ import { continueTask } from "./tools/continue-task.ts";
 import { removeTaskWorktree } from "./tools/remove-worktree.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
-import { sweepStaleTasks, pruneOutputs } from "./reaper.ts";
+import { sweepStaleTasks, pruneOutputs, pruneWorktrees } from "./reaper.ts";
+
+/** When worktree retention last ran in this process (see the sweep below). */
+let lastWorktreePrune = 0;
 import { appendAudit } from "./audit.ts";
 
 /**
@@ -311,6 +314,7 @@ const TOOL_DEFS = [
       deliver: { type: ["boolean", "null"], description: "Default true. Set false to record the task without running anyone, leaving it for a manual claim_task." },
       request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
       read_only: { type: ["boolean", "null"], description: READ_ONLY_DESCRIPTION },
+      isolation: { type: ["string", "null"], enum: ["worktree", null], description: "\"worktree\": the task is worked in a new git worktree on its own branch (cempala/<task>), made now from the repository HEAD, so the delivered agent - or whoever claims it - never touches your working tree. Needs a cwd inside a git repository. The result worktree gives the path and branch; remove_worktree cleans up." },
     },
     required: ["description", "created_by", "cwd"],
   }),
@@ -382,7 +386,7 @@ const TOOL_DEFS = [
     },
     required: ["task_id"],
   }),
-  tool("continue_task", "Send a follow-up turn to the SAME agent session a finished task ran in, so the agent keeps its context. Runs in the original task's agent and cwd and is judged like any dispatch (denylist, trust boundary, one-hop, sandbox). It can never be looser than the original: allow_network and read_only default to the original's and may only narrow. Returns a dispatch result plus parent_task_id.", {
+  tool("continue_task", "Send a follow-up turn to the SAME agent session a finished task ran in, so the agent keeps its context. Runs in the original task's agent and cwd (its worktree, for an isolated task) and is judged like any dispatch (denylist, trust boundary, one-hop, sandbox). It can never be looser than the original: allow_network and read_only default to the original's and may only narrow. Returns a dispatch result plus parent_task_id.", {
     type: "object",
     properties: {
       task_id: { type: "string", description: "The finished task to continue." },
@@ -549,6 +553,14 @@ server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
   try {
     pruneOutputs(db, { outputDir: cfg.server.output_dir, retentionDays: cfg.server.output_retention_days });
   } catch { /* retention is housekeeping; it never fails a tool call */ }
+  // Worktree retention runs git, so at most once every ten minutes rather
+  // than on every call.
+  if (cfg.server.worktree_retention_days && Date.now() - lastWorktreePrune > 10 * 60 * 1000) {
+    lastWorktreePrune = Date.now();
+    // Not awaited: housekeeping never delays the call it rides on.
+    pruneWorktrees(db, { worktreesDir: worktreesDir(cfg), retentionDays: cfg.server.worktree_retention_days })
+      .catch(() => { /* housekeeping, as above */ });
+  }
   appendAudit(db, {
     tool: name,
     args: args ?? {},

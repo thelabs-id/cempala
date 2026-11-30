@@ -26,13 +26,13 @@
 //          task_id, network_enforcement}. The process keeps running; only
 //          `check_task` can retrieve its eventual result.
 
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
 import { evaluateTrustBoundary } from "../security/trust-boundary.ts";
 import { effectivePathDenylist, findPromptDenylistHit, matchAbsolutePathDenylist, PROMPT_DENYLIST_GUIDANCE } from "../security/denylist.ts";
-import { canonicalize } from "../security/paths.ts";
+import { canonicalize, isInside } from "../security/paths.ts";
 import { ensureAbsolute, expandHome } from "../platform/paths.ts";
 import { resolveAgentArgv, readOnlyProblem, type AgentId, type NetworkEnforcement, type ReadOnlyEnforcement } from "./agent-args.ts";
 import { AGENT_IDS } from "../config.ts";
@@ -43,7 +43,7 @@ import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
-import { createWorktree, type Worktree } from "./worktree.ts";
+import { commonGitDir, createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
 
 export interface DispatchInput {
@@ -133,6 +133,103 @@ export interface DispatchContinuation {
   resumeSessionId: string;
   /** The task being continued, recorded as this one's parent. */
   parentTaskId: string;
+  /**
+   * The worktree the parent ran in, if it was isolated. The continuation
+   * runs there too and records it, so it shows on the new row and
+   * remove_worktree knows the worktree is still in use.
+   */
+  worktree?: Worktree;
+}
+
+/** Where worktree-isolated tasks get their worktrees: beside the database. */
+export function worktreesDir(cfg: AppConfig): string {
+  return join(dirname(cfg.server.db_path), "worktrees");
+}
+
+export type WorktreePrep =
+  | { kind: "made"; worktree: Worktree }
+  /** The ORIGINAL location is not allowed: no worktree was made. */
+  | { kind: "refused"; verdict: Exclude<RecordVerdict, { kind: "allowed" }> }
+  | { kind: "failed"; error: string };
+
+/**
+ * Judge the original location, and only if it is allowed make a worktree
+ * of it. Creating a worktree must never be a way around the trust boundary
+ * — a repository on a denylisted or unapproved path does not get a fresh
+ * copy under ~/.cempala to run in. Shared by dispatch and create_task.
+ */
+export function prepareWorktree(db: DB, cfg: AppConfig, originCwd: string, taskId: string): WorktreePrep {
+  const origin = classifyForRecord(db, cfg, originCwd);
+  if (origin.kind !== "allowed") return { kind: "refused", verdict: origin };
+  // Where the worktree would go must itself be allowed: with a db_path
+  // outside the trust boundary, the run would otherwise only be refused
+  // (needs_approval) after the worktree exists, naming a path that is not
+  // the one needing approval.
+  const dest = classifyForRecord(db, cfg, canonicalize(worktreesDir(cfg)));
+  if (dest.kind !== "allowed") {
+    return {
+      kind: "failed",
+      error: `worktrees are made in ${worktreesDir(cfg)}, which is not allowed by the trust boundary (${dest.kind === "rejected" ? dest.error : dest.reason}); approve it with approve_path, or keep [server].db_path inside the home directory`,
+    };
+  }
+  // A worktree is a checkout of the WHOLE repository, not of the requested
+  // folder — so the repository root must pass the trust boundary too. A
+  // repository rooted at the home directory (a dotfiles repo) would
+  // otherwise copy tracked files from denylisted directories into a
+  // worktree that is not denylisted, and an approval of one subdirectory
+  // outside the home would copy its unapproved siblings.
+  const found = repoRoot(originCwd);
+  if (!found.ok) return { kind: "failed", error: found.error };
+  const rootVerdict = classifyForRecord(db, cfg, canonicalize(found.root));
+  if (rootVerdict.kind !== "allowed") {
+    const why = rootVerdict.kind === "rejected" ? rootVerdict.error
+      : rootVerdict.reason === "ancestor_of_denylist"
+        ? "it contains a denylisted directory"
+        : "it is outside the home directory and not approved (approve it with approve_path to use isolation)";
+    return {
+      kind: "failed",
+      error: `isolation checks out the whole repository, and its root ${found.root} is not allowed: ${why}`,
+    };
+  }
+  // And so must the repository's git directory, which `git worktree add`
+  // writes to (the new branch, the registration) — for a linked checkout it
+  // is somewhere else entirely.
+  const common = commonGitDir(originCwd);
+  if (!common) return { kind: "failed", error: `could not find the git directory of ${found.root}` };
+  const commonVerdict = classifyForRecord(db, cfg, canonicalize(common));
+  if (commonVerdict.kind !== "allowed") {
+    return { kind: "failed", error: `isolation writes to the repository's git directory ${common}, which is not allowed by the trust boundary` };
+  }
+  const made = createWorktree(originCwd, taskId, worktreesDir(cfg));
+  if (!made.ok) return { kind: "failed", error: made.error };
+  // The run directory, resolved, must still be INSIDE the worktree. The
+  // caller's subdirectory is mapped by name, and in the committed tree that
+  // name can be a symlink (a real directory in the caller's checkout, a link
+  // in HEAD): following it would run the agent outside its worktree —
+  // possibly in the very tree isolation exists to protect. The trust
+  // boundary alone cannot catch that, because the target can be allowed.
+  const runCwd = canonicalize(made.worktree.runCwd);
+  if (!isInside(runCwd, canonicalize(made.worktree.path))) {
+    discardWorktree(made.worktree);
+    return {
+      kind: "failed",
+      error: `${made.worktree.runCwd} resolves to ${runCwd}, outside the worktree (a symlink in the committed tree); run from the repository root or a directory that is real in HEAD`,
+    };
+  }
+  // And it must exist there: a directory that is untracked in the caller's
+  // checkout is simply absent from a checkout of HEAD.
+  if (!isDirectory(runCwd)) {
+    discardWorktree(made.worktree);
+    return {
+      kind: "failed",
+      error: `${originCwd} is not in the repository's last commit (untracked or uncommitted?), so the worktree has no such directory; commit it, or run from a directory that is in HEAD`,
+    };
+  }
+  return { kind: "made", worktree: { ...made.worktree, runCwd } };
+}
+
+function isDirectory(p: string): boolean {
+  try { return statSync(p).isDirectory(); } catch { return false; }
 }
 
 export async function dispatch(
@@ -250,7 +347,15 @@ export async function dispatch(
   if (input.isolation !== undefined && input.isolation !== null && input.isolation !== "worktree") {
     return { ok: false, error: `isolation must be "worktree" when given (got ${JSON.stringify(input.isolation)})`, code: "invalid_input" };
   }
-  let worktree: Worktree | null = null;
+  if (input.isolation === "worktree" && continuation) {
+    return { ok: false, error: "a continuation runs where its parent ran; isolation cannot be set on it", code: "invalid_input" };
+  }
+  // A continuation of an isolated task runs in the same worktree — and
+  // only there. Its directory is re-resolved now, so a path inside the
+  // worktree replaced by a symlink since the first run cannot take the
+  // agent somewhere else.
+  // (Checked below, after a keyed retry has had its answer.)
+  let worktree: Worktree | null = continuation?.worktree ?? null;
   // Judge FIRST, then record the row already carrying its verdict.
   //
   // The row is never visible in an unjudged state, because it does not
@@ -266,7 +371,7 @@ export async function dispatch(
   if (keyProblem) return { ok: false, error: keyProblem, code: "invalid_input" };
   // Everything that defines this request, execution options included —
   // a retry that changes any of them is different work, not a duplicate.
-  const fingerprint = requestFingerprint({
+  const fingerprintParts = {
     // The cwd as REQUESTED (absolutized, symlinks not followed): what the
     // path resolves to can change between attempts — that is a fact about
     // the filesystem to re-judge, not a different request.
@@ -275,13 +380,21 @@ export async function dispatch(
     allowed_tools: Array.isArray(input.allowed_tools) ? [...input.allowed_tools].sort() : null,
     read_only: readOnly,
     resume: continuation ? { session: continuation.resumeSessionId, parent: continuation.parentTaskId } : null,
-    isolation: input.isolation ?? null,
-  });
+    // Only when set: a fingerprint hashes every key, a null one included,
+    // so adding `isolation: null` to every request would make a retry of a
+    // row recorded by an older cempala a request_key_conflict.
+    ...(input.isolation ? { isolation: input.isolation } : {}),
+  };
+  const fingerprint = requestFingerprint(fingerprintParts);
+  // The same request as written by a development build between releases,
+  // which hashed `isolation: null` into every request: still this request.
+  // (An isolated request has no such twin — it is always different work.)
+  const legacyFingerprint = input.isolation ? null : requestFingerprint({ ...fingerprintParts, isolation: null });
   const answerDuplicate = (): Result<DispatchOutput | DispatchDuplicate> | null => {
     if (requestKey === null) return null;
     const existing = findByRequestKey(db, createdBy, requestKey);
     if (!existing) return null;
-    const mismatch = keyMismatch(existing, fingerprint);
+    const mismatch = keyMismatch(existing, fingerprint, [legacyFingerprint]);
     if (mismatch) return { ok: false, error: mismatch, code: "request_key_conflict" };
     if (existing.status === "rejected") {
       return {
@@ -330,16 +443,39 @@ export async function dispatch(
   const duplicate = answerDuplicate();
   if (duplicate) return duplicate;
 
+  // A continuation into an existing worktree. After the duplicate lookup, so
+  // a keyed retry of a continuation that already ran still gets its
+  // recorded answer once the worktree has been cleaned up.
+  if (worktree) {
+    if (worktreeRemovalClaimed(db, worktree.path) || !existsSync(worktree.path)) {
+      return {
+        ok: false,
+        error: `worktree ${worktree.path} has been removed; its branch ${worktree.branch} keeps the work — start a new task for a follow-up`,
+        code: "worktree_removed",
+      };
+    }
+    // The root itself must still be cempala's own worktree directory, not a
+    // link to somewhere else; then the run directory must resolve inside it.
+    if (!isOwnWorktree(worktree.path, worktree.repo, worktreesDir(cfg), canonicalize, isInside, worktree.gitDir)
+      || !isInside(validatedCwd, canonicalize(worktree.path))) {
+      return {
+        ok: false,
+        error: `${input.cwd} now resolves to ${validatedCwd}, which is not inside worktree ${worktree.path} as cempala made it; a continuation runs only inside its own worktree`,
+        code: "worktree_escape",
+      };
+    }
+  }
+
   /** Insert the judged row. False when a concurrent retry with this key got there first. */
   const record = (status: string, result: string | null, completed: boolean): boolean => {
     try {
       db.run(
-        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo)
-         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, result, completed_at, request_key, request_fingerprint, agent_session_id, parent_task_id, worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir)
+         VALUES (?, ?, ?, ?, ?, ?, 'dispatch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [id, input.prompt, createdBy, input.target_agent, validatedCwd, status, createdAt, result,
          completed ? Date.now() : null, requestKey, requestKey === null ? null : fingerprint,
          continuation?.resumeSessionId ?? null, continuation?.parentTaskId ?? null,
-         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null],
+         worktree?.path ?? null, worktree?.branch ?? null, worktree?.base ?? null, worktree?.repo ?? null, worktree?.gitDir ?? null],
       );
       return true;
     } catch (err) {
@@ -365,29 +501,39 @@ export async function dispatch(
     return { ok: false, error: why, code: "nested_dispatch" };
   }
 
-  // Worktree isolation. The ORIGINAL location is judged first: creating a
-  // worktree must never be a way around the trust boundary — a repository
-  // on a denylisted or unapproved path does not get a fresh copy under
-  // ~/.cempala to run in. Only then is the worktree made, and the run is
-  // judged and executed there like any other.
+  // Worktree isolation: the original location is judged first (see
+  // prepareWorktree); then the run is judged and executed in the worktree
+  // like any other.
+  let freshWorktree = false;
+  const originCwd = validatedCwd;
   if (input.isolation === "worktree") {
-    const origin = classifyForRecord(db, cfg, validatedCwd);
-    if (origin.kind === "rejected") {
-      if (!record("rejected", origin.record, true)) return lostRace();
-      return { ok: false, error: origin.error, code: origin.code };
-    }
-    if (origin.kind === "needs_approval") {
+    const prep = prepareWorktree(db, cfg, validatedCwd, id);
+    if (prep.kind === "refused") {
+      if (prep.verdict.kind === "rejected") {
+        if (!record("rejected", prep.verdict.record, true)) return lostRace();
+        return { ok: false, error: prep.verdict.error, code: prep.verdict.code };
+      }
       if (!record("needs_approval", null, false)) return lostRace();
-      return { ok: true, data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: origin.reason } };
+      return { ok: true, data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: prep.verdict.reason } };
     }
-    const made = createWorktree(validatedCwd, id, join(dirname(cfg.server.db_path), "worktrees"));
-    if (!made.ok) {
-      if (!record("rejected", `worktree isolation failed: ${made.error}`, true)) return lostRace();
-      return { ok: false, error: `worktree isolation failed: ${made.error}`, code: "worktree_failed" };
+    if (prep.kind === "failed") {
+      if (!record("rejected", `worktree isolation failed: ${prep.error}`, true)) return lostRace();
+      return { ok: false, error: `worktree isolation failed: ${prep.error}`, code: "worktree_failed" };
     }
-    worktree = made.worktree;
+    worktree = prep.worktree;
+    freshWorktree = true;
     validatedCwd = canonicalize(worktree.runCwd);
   }
+  // A worktree made for this call that will never be run in is removed
+  // again, branch and all: it holds nothing but the base commit, and left
+  // behind it would only be clutter that looks like someone's work.
+  // The row then records the original location, as if no worktree was made.
+  const discardFresh = () => {
+    if (!freshWorktree || !worktree) return;
+    discardWorktree(worktree);
+    worktree = null;
+    validatedCwd = originCwd;
+  };
 
   const verdict = classifyForExecution(db, cfg, {
     taskId: id,
@@ -404,17 +550,29 @@ export async function dispatch(
   });
 
   if (verdict.kind === "rejected") {
+    discardFresh();
     if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
+    discardFresh();
     if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) return lostRace();
+  if (!record("pending", null, false)) { discardFresh(); return lostRace(); }
+  // A continuation into an existing worktree: now that this row exists (and
+  // so counts as the worktree being in use), make sure no removal claimed
+  // the worktree before it did — see claimWorktreeRemoval. Either the claim
+  // saw this row and backed off, or it got there first and this run must
+  // not start in a directory that is being deleted.
+  if (worktree && !freshWorktree && worktreeRemovalClaimed(db, worktree.path)) {
+    const why = `worktree ${worktree.path} was removed before this continuation could start; its branch ${worktree.branch} keeps the work`;
+    db.run(`UPDATE tasks SET status = 'rejected', result = ?, completed_at = ? WHERE id = ? AND status = 'pending'`, [why, Date.now(), id]);
+    return { ok: false, error: why, code: "worktree_removed" };
+  }
   const ran = await verdict.run(
     clampWait(input.wait_seconds, cfg.dispatch.default_wait_seconds, cfg.dispatch.max_wait_seconds),
   );

@@ -25,6 +25,14 @@ export interface ServerConfig {
    * The task row and the audit log are never pruned.
    */
   output_retention_days?: number;
+  /**
+   * Remove the git worktree of a worktree-isolated task this many days after
+   * the last task in it finished — but only a CLEAN worktree, and never its
+   * branch, so nothing is lost: every commit stays on the branch. A worktree
+   * with uncommitted changes is always left for remove_worktree. Absent or 0
+   * keeps worktrees until removed by hand (the default).
+   */
+  worktree_retention_days?: number;
 }
 
 export interface TrustConfig {
@@ -128,9 +136,11 @@ export function loadConfig(path: string = DEFAULT_CONFIG_PATH): AppConfig {
   merged.trust.denylist = merged.trust.denylist.map((d) => ensureAbsolute(expandHome(d)));
   // A retention that is not a whole, non-negative number of days is a typo,
   // and guessing what it meant would delete files on a guess.
-  const keep = merged.server.output_retention_days;
-  if (keep !== undefined && (typeof keep !== "number" || !Number.isInteger(keep) || keep < 0)) {
-    throw new Error(`cempala config rejected: [server].output_retention_days must be a whole number of days (0 keeps outputs forever); got ${JSON.stringify(keep)}`);
+  for (const key of ["output_retention_days", "worktree_retention_days"] as const) {
+    const keep = merged.server[key];
+    if (keep !== undefined && (typeof keep !== "number" || !Number.isInteger(keep) || keep < 0)) {
+      throw new Error(`cempala config rejected: [server].${key} must be a whole number of days (0 keeps them forever); got ${JSON.stringify(keep)}`);
+    }
   }
   merged.source = path;
   return merged;
@@ -216,6 +226,11 @@ output_dir = "~/.cempala/outputs"
 # Delete finished tasks' captured output after this many days. 0 (the
 # default) keeps it forever. Task rows and the audit log are never pruned.
 # output_retention_days = 30
+# Remove a worktree-isolated task's git worktree this many days after it
+# finished. Only clean worktrees are removed, and their branches are always
+# kept, so no commit is lost. 0 (the default) keeps them until you run
+# remove_worktree.
+# worktree_retention_days = 14
 
 [trust]
 # \`home_root\` is intentionally absent. When this key is missing, the
