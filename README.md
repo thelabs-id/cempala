@@ -417,6 +417,23 @@ bash scripts/test-uninstall.sh
 
 Both drive the real scripts in a throwaway `HOME` with stub agent CLIs — `test-install.sh` against a stubbed `curl` and a release fixture, `test-uninstall.sh` against a *real compiled* cempala, since the uninstaller delegates its two delicate steps to the binary and a stub would prove almost nothing. Both run every case under `/bin/bash` as well as the bash on your `PATH`. Running them under the *oldest* bash you support is the point, not a detail: macOS still ships bash 3.2, which is what `curl … | bash` gets there, and it differs from any bash you're likely to have locally — an empty array expanded under `set -u` is an error rather than nothing. CI runs both on macOS as well as Linux for exactly that reason.
 
+The Windows installer has its own suite, run against a compiled binary:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1 -Binary dist\cempala-windows-x64.exe
+```
+
+Each case runs the real `install.ps1` in a fresh Windows PowerShell 5.1, the version `irm … | iex` gets. The sandbox has a space in its home path, serves downloads from a release fixture, and uses stub agent CLIs. The cases cover:
+- a fresh install;
+- an idempotent re-run, including claude's "already exists";
+- an upgrade while the old binary is running and locked;
+- checksum failures that install nothing;
+- native ARM64, and the x64 fallback for older pinned releases;
+- quoted manual commands when an agent CLI is missing;
+- cleanup of the old `%LOCALAPPDATA%` location.
+
+It keeps the "user PATH" in a file and checks at the end that the real one in the registry was never touched. CI runs it on both Windows runners, x64 and ARM64.
+
 The uninstaller suite leans hardest on the failure modes, because those are the ones that quietly do damage: an unwritable rc file, a CLI whose `mcp remove` fails, a config it can't parse, a binary too old to know the flags. Each asserts the non-zero exit and the partial-uninstall banner, plus binary retention where a retry needs it; the purge-after-failure cases additionally assert that the database survives. A cleanup that can't finish must never look like one that did.
 
 `.github/workflows/verify.yml` runs the unit suite on Linux, macOS and Windows, both installer suites on Linux and macOS, and smoke-tests all six build artifacts on matching hardware. The binaries are built once and shipped to each runner, so what gets tested is the exact build output rather than a fresh per-platform rebuild. Some of the suite is meaningful only off Windows — the `spawnDetached` survival test is skipped there by design — so on a Windows machine, run the POSIX side in a Linux container before pushing:
