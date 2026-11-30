@@ -440,6 +440,20 @@ export function removeWorktree(
       if (lines.some((l) => !l.startsWith("!!"))) {
         return { ok: false, error: `the worktree at ${path} has uncommitted changes; commit them, or pass force: true to discard them`, code: "dirty_worktree" };
       }
+      // Files flagged assume-unchanged or skip-worktree are hidden from
+      // status even when edited, so a "clean" status proves nothing about
+      // them. `git ls-files -v` tags them (measured): a lowercase tag for
+      // assume-unchanged, "S" for skip-worktree.
+      const flags = git(["-C", path, "ls-files", "-v"]);
+      if (flags.code !== 0) return { ok: false, error: `could not read the worktree's index: ${flags.err}`, code: "git_failed" };
+      const hidden = flags.out.split(/\r?\n/).filter((l) => /^[a-z] /.test(l) || l.startsWith("S "));
+      if (hidden.length > 0) {
+        return {
+          ok: false,
+          error: `the worktree at ${path} has ${hidden.length} file(s) flagged assume-unchanged or skip-worktree (${hidden.slice(0, 3).map((l) => l.slice(2)).join(", ")}), whose edits git status does not show; pass force: true if they can go`,
+          code: "dirty_worktree",
+        };
+      }
       if (lines.length > 0) {
         const some = lines.slice(0, 3).map((l) => l.slice(3)).join(", ");
         return {

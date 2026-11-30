@@ -750,3 +750,21 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 11", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 12", () => {
+  test("an edit hidden by assume-unchanged or skip-worktree is not deleted as 'clean'", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+        const id = flag === "--assume-unchanged" ? "assume00-task" : "skipwt00-task";
+        const wt = recorded(env, cfg, repo, id);
+        git(wt.path, "update-index", flag, "src/app.txt");
+        writeFileSync(join(wt.path, "src", "app.txt"), "an edit git status will not show\n");
+        expect(git(wt.path, "status", "--porcelain")).toBe("");
+        const r = await removeTaskWorktree(env.db, { task_id: id });
+        expect(!r.ok && r.code).toBe("dirty_worktree");
+        expect(existsSync(join(wt.path, "src", "app.txt"))).toBe(true);
+      }
+    } finally { cleanup(); }
+  }));
+});
