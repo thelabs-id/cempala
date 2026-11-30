@@ -328,6 +328,13 @@ try {
   $ocAdd += @("--", $dest)
   Register-Agent -Name "opencode" -AddArgs $ocAdd `
                                   -RemoveArgs @("mcp", "remove", "cempala")
+  # After upgrading on OpenCode 2.x, an older install's 1.x-layout entry
+  # (mcp.cempala) sits beside the new mcp.servers.cempala; drop the stale one.
+  # Never fatal: 2.x reads either layout.
+  if ($ocAdd -contains "--global") {
+    $pruneResult = Invoke-Cli -Exe $dest -CliArgs @("--prune-opencode-legacy") -NoStdin
+    if ($pruneResult.Output) { Write-Host $pruneResult.Output }
+  }
 
   # Antigravity has no `mcp add` subcommand -- `agy --help` lists agent,
   # changelog, help, install, models, plugin and update, and the docs say to

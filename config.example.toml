@@ -76,7 +76,6 @@ permission_args = ["--mode", "accept-edits"]
 
 [agents.opencode]
 exec_command = ["opencode", "run"]
-# Leave `model` unset: OpenCode then uses the model configured in OpenCode
-# itself, as every other agent uses its own. Set it only to override that
-# for runs Cempala starts, e.g. "opencode/big-pickle".
-# model = "opencode/big-pickle"
+# The model is the one configured in OpenCode itself, as for every agent.
+# Headless `opencode run` reads the `model` key in OpenCode's own config,
+# not the model last picked in its TUI, so set it there.

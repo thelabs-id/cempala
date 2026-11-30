@@ -46,12 +46,24 @@ export interface KeyedTask {
   exit_code: number | null;
   network_enforcement: NetworkEnforcement | null;
   request_fingerprint: string | null;
+  /** The worktree an isolated task was given, if any. */
+  worktree_path: string | null;
+  worktree_branch: string | null;
+  worktree_base: string | null;
+}
+
+/** The `worktree` a reply carries for a keyed task, or nothing for a non-isolated one. */
+export function keyedWorktree(t: KeyedTask): { worktree?: { path: string; branch: string; base: string } } {
+  return t.worktree_path && t.worktree_branch && t.worktree_base
+    ? { worktree: { path: t.worktree_path, branch: t.worktree_branch, base: t.worktree_base } }
+    : {};
 }
 
 /** The task already recorded under this key, if any. */
 export function findByRequestKey(db: DB, createdBy: string | null | undefined, key: string): KeyedTask | undefined {
   return db.get<KeyedTask>(
-    `SELECT id AS task_id, cwd AS path, status, result, exit_code, network_enforcement, request_fingerprint
+    `SELECT id AS task_id, cwd AS path, status, result, exit_code, network_enforcement, request_fingerprint,
+            worktree_path, worktree_branch, worktree_base
        FROM tasks WHERE COALESCE(created_by, '') = ? AND request_key = ?`,
     [createdBy ?? "", key],
   );

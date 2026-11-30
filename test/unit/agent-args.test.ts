@@ -297,13 +297,9 @@ describe("resolveOpenCodeArgv (AC-13)", () => {
     expect(policy.permission.task).toBe("deny");
   });
 
-  test("uses a configured model without letting it alter Cempala's fixed flags", () => {
-    const cfg: AppConfig = {
-      ...CFG,
-      agents: { ...CFG.agents, opencode: { ...CFG.agents.opencode, model: "opencode/big-pickle" } },
-    };
-    expect(resolveOpenCodeArgv(cfg, "do thing", false, "applies").argv)
-      .toEqual(["opencode", "run", "--format", "json", "--title", "", "--model", "opencode/big-pickle"]);
+  test("never passes a model: OpenCode uses the one configured in OpenCode", () => {
+    expect(resolveOpenCodeArgv(CFG, "do thing", false, "applies").argv)
+      .toEqual(["opencode", "run", "--format", "json", "--title", ""]);
   });
 
   test("network-enabled runs allow OpenCode web tools and report allowed", () => {
@@ -327,14 +323,17 @@ describe("resolveOpenCodeArgv (AC-13)", () => {
       .toBe("dangerously-skip-permissions");
   });
 
-  test("a configured OpenCode model is trimmed and subject to the same safety validation", () => {
+  test("a model left in an older config is ignored, and reported", () => {
     const dir = mkdtempSync(join(tmpdir(), "cempala-opencode-model-"));
     const p = join(dir, "config.toml");
     try {
-      writeFileSync(p, `[agents.opencode]\nmodel = "  opencode/big-pickle  "\n`, "utf8");
-      expect(loadConfig(p).agents.opencode.model).toBe("opencode/big-pickle");
-      writeFileSync(p, `[agents.opencode]\nmodel = "--auto"\n`, "utf8");
-      expect(() => loadConfig(p)).toThrow("forbidden flag '--auto'");
+      writeFileSync(p, `[agents.opencode]\nmodel = "opencode/big-pickle"\n`, "utf8");
+      const cfg = loadConfig(p);
+      expect("model" in cfg.agents.opencode).toBe(false);
+      expect(cfg.notices?.[0]).toContain("agents.opencode.model is no longer used");
+      expect(resolveOpenCodeArgv(cfg, "x", false).argv).not.toContain("--model");
+      writeFileSync(p, `[agents.opencode]\nexec_command = ["opencode", "run"]\n`, "utf8");
+      expect(loadConfig(p).notices).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

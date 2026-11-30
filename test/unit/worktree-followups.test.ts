@@ -58,7 +58,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
   test("create_task isolates too: the row, its cwd and a manual claimer all point into the worktree", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const r = createTask(env.db, cfg, { description: "work", created_by: "me", assigned_to: "codex", cwd: join(repo, "src"), deliver: false, isolation: "worktree" });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "me", assigned_to: "codex", cwd: join(repo, "src"), deliver: false, isolation: "worktree" });
       if (!r.ok || r.data.status !== "pending") throw new Error(JSON.stringify(r));
       const wt = r.data.worktree!;
       same(r.data.cwd, join(wt.path, "src"));
@@ -74,7 +74,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
   test("create_task delivers into the worktree", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const r = createTask(env.db, cfg, { description: "work", created_by: "me", assigned_to: "codex", cwd: repo, isolation: "worktree" });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "me", assigned_to: "codex", cwd: repo, isolation: "worktree" });
       if (!r.ok || !("worktree" in r.data) || !r.data.worktree) throw new Error(JSON.stringify(r));
       const wt = r.data.worktree;
       for (let i = 0; i < 100 && !existsSync(join(wt.path, "agent-was-here.txt")); i++) await Bun.sleep(100);
@@ -93,7 +93,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
     try {
       const d = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "now rm -rf build", cwd: repo, isolation: "worktree" });
       expect(!d.ok && d.code).toBe("denylist_prompt");
-      const c = createTask(env.db, cfg, { description: "now rm -rf build", created_by: "me", assigned_to: "codex", cwd: repo, isolation: "worktree" });
+      const c = await createTask(env.db, cfg, { description: "now rm -rf build", created_by: "me", assigned_to: "codex", cwd: repo, isolation: "worktree" });
       expect(!c.ok && c.code).toBe("denylist_prompt");
       expect(git(repo, "worktree", "list").split("\n").length).toBe(1);
       expect(git(repo, "branch", "--list", "cempala/*")).toBe("");
@@ -107,7 +107,7 @@ describe.skipIf(!HAS_GIT)("worktree isolation — create_task, continue_task, di
   test("continue_task runs in the parent's worktree, keeps it in use, and refuses once it is gone", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const made = createWorktree(repo, "parent00-task", worktreesDir(cfg));
+      const made = await createWorktree(repo, "parent00-task", worktreesDir(cfg));
       if (!made.ok) throw new Error(made.error);
       const wt = made.worktree;
       env.db.run(
@@ -154,8 +154,8 @@ describe.skipIf(!HAS_GIT)("worktree retention", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
       const dir = worktreesDir(cfg);
-      const mk = (id: string, status: string, completedAt: number) => {
-        const m = createWorktree(repo, id, dir);
+      const mk = async (id: string, status: string, completedAt: number) => {
+        const m = await createWorktree(repo, id, dir);
         if (!m.ok) throw new Error(m.error);
         env.db.run(
           `INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, worktree_path, worktree_branch, worktree_base, worktree_repo)
@@ -165,11 +165,11 @@ describe.skipIf(!HAS_GIT)("worktree retention", () => {
       };
       const day = 24 * 60 * 60 * 1000;
       const now = 100 * day;
-      const oldClean = mk("aaaaaaaa-1", "completed", now - 30 * day);
-      const oldDirty = mk("bbbbbbbb-1", "completed", now - 30 * day);
+      const oldClean = await mk("aaaaaaaa-1", "completed", now - 30 * day);
+      const oldDirty = await mk("bbbbbbbb-1", "completed", now - 30 * day);
       writeFileSync(join(oldDirty.path, "unsaved.txt"), "work in progress");
-      const recent = mk("cccccccc-1", "completed", now - 1 * day);
-      const active = mk("dddddddd-1", "running", now - 30 * day);
+      const recent = await mk("cccccccc-1", "completed", now - 1 * day);
+      const active = await mk("dddddddd-1", "running", now - 30 * day);
 
       expect(await pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 0 }, now)).toBe(0);
       expect(await pruneWorktrees(env.db, { worktreesDir: dir, retentionDays: 14 }, now)).toBe(1);

@@ -279,8 +279,22 @@ export function readCaptureTail(path: string | null | undefined, maxBytes: numbe
 export function extractAgentSessionId(agent: string, text: string): string | null {
   const key = { codex: "thread_id", claude: "session_id", antigravity: "conversation_id", opencode: "sessionID" }[agent];
   if (!key) return null;
-  const m = new RegExp(`"${key}"\\s*:\\s*"([A-Za-z0-9_.:-]{6,200})"`).exec(text);
+  const m = new RegExp(`"${key}"\\s*:\\s*"(${SESSION_ID_PATTERN})"`).exec(text);
   return m ? m[1]! : null;
+}
+
+/**
+ * What a session id may look like. It is passed to the agent CLI as its own
+ * argv element, so it must never begin with `-`: `--resume <id>` takes an
+ * OPTIONAL value in Claude, and an id like `--dangerously-…` would be parsed
+ * as a flag rather than as the value.
+ */
+const SESSION_ID_PATTERN = "[A-Za-z0-9][A-Za-z0-9_.:-]{5,199}";
+const SESSION_ID_RE = new RegExp(`^${SESSION_ID_PATTERN}$`);
+
+/** Whether `id` is safe to hand an agent CLI as a session id. */
+export function isSafeSessionId(id: string): boolean {
+  return SESSION_ID_RE.test(id);
 }
 
 /** The FIRST `maxBytes` of a capture — where Codex prints its session id. */

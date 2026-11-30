@@ -151,7 +151,17 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
   // server's directory as the project, looked for the task's files there,
   // and was refused the real cwd as an "external directory". A shell keeps
   // PWD in step with cd; a launcher that changes directory must too.
+  //
+  // The variables that tell git WHICH repository to use are dropped for the
+  // same reason: the child runs in the task's cwd, and an inherited GIT_DIR
+  // (a server started from inside a git hook has one) would point every git
+  // command the agent runs at another repository — an isolated run would
+  // commit to the user's real one. Identity and transport settings
+  // (GIT_AUTHOR_*, GIT_SSH_COMMAND, ...) are left alone.
   const env: Record<string, string | undefined> = { ...process.env, ...(opts.env ?? {}), PWD: opts.cwd };
+  for (const k of Object.keys(env)) {
+    if (REPO_LOCATING_GIT_VARS.has(k.toUpperCase())) delete env[k];
+  }
 
   // See shouldDetach() — on Windows this depends on what we're actually
   // launching, and the difference is measured, not assumed. It doubles as
@@ -188,6 +198,13 @@ export function spawnDetached(opts: SpawnOptions): SpawnHandle {
     exitCode: () => proc.exitCode,
   };
 }
+
+/** Git variables that select a repository, work tree or index rather than configure git. */
+export const REPO_LOCATING_GIT_VARS = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+]);
 
 /**
  * Whether to pass `detached` for a given executable.

@@ -149,10 +149,10 @@ describe("dispatch and create_task", () => {
   test("create_task delivers read-only too, and refuses what cannot be enforced", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
     try {
-      const ok = createTask(env.db, cfg, { description: "look", created_by: "codex", assigned_to: "claude", cwd, read_only: true });
+      const ok = await createTask(env.db, cfg, { description: "look", created_by: "codex", assigned_to: "claude", cwd, read_only: true });
       if (!ok.ok) throw new Error(JSON.stringify(ok));
       expect(ok.data).toMatchObject({ delivery: "dispatched" });
-      const no = createTask(env.db, cfg, { description: "look 2", created_by: "claude", assigned_to: "opencode", cwd, read_only: true });
+      const no = await createTask(env.db, cfg, { description: "look 2", created_by: "claude", assigned_to: "opencode", cwd, read_only: true });
       expect(no.ok).toBe(false);
       if (!no.ok) expect(no.code).toBe("read_only_unsupported");
       await Bun.sleep(1_500); // let the delivered run settle before cleanup

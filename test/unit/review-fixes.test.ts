@@ -240,26 +240,26 @@ describe("#6 cancelled and terminated are reported separately and truthfully", (
   }));
 });
 
-describe("#7 request fingerprints", () => {
-  test("an exact retry after someone claimed the task is a duplicate, not a conflict", withEnv((env) => {
+describe("#7 request fingerprints", async () => {
+  test("an exact retry after someone claimed the task is a duplicate, not a conflict", withEnv(async (env) => {
     const cfg = cfgWith(env.cfg, "fast.js");
     // Unassigned, so the claim is allowed — and it rewrites assigned_to,
     // which is exactly the mutable column the fingerprint must not depend on.
     const args = { description: "work", created_by: "claude", assigned_to: null, cwd, deliver: false, request_key: "k" };
-    const first = createTask(env.db, cfg, args);
+    const first = await createTask(env.db, cfg, args);
     if (!first.ok) throw new Error(JSON.stringify(first));
     expect(claimTask(env.db, { task_id: first.data.task_id, agent_id: "someone-else" }).ok).toBe(true);
     expect(env.db.get<{ a: string }>(`SELECT assigned_to AS a FROM tasks WHERE id = ?`, [first.data.task_id])?.a).toBe("someone-else");
-    const retry = createTask(env.db, cfg, args);
+    const retry = await createTask(env.db, cfg, args);
     if (!retry.ok) throw new Error(JSON.stringify(retry));
     expect(retry.data.status).toBe("duplicate");
   }));
 
-  test("changing deliver is a different request", withEnv((env) => {
+  test("changing deliver is a different request", withEnv(async (env) => {
     const cfg = cfgWith(env.cfg, "fast.js");
     const base = { description: "work", created_by: "claude", assigned_to: "someone", cwd, request_key: "k2" };
-    expect(createTask(env.db, cfg, { ...base, deliver: false }).ok).toBe(true);
-    const r = createTask(env.db, cfg, { ...base, deliver: true });
+    expect((await createTask(env.db, cfg, { ...base, deliver: false })).ok).toBe(true);
+    const r = await createTask(env.db, cfg, { ...base, deliver: true });
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.code).toBe("request_key_conflict");
   }));

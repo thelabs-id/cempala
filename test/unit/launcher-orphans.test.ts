@@ -49,7 +49,7 @@ describe.skipIf(platform !== "win32" || !HAS_GIT)("Windows: the agent behind a l
         server: { db_path: join(root, ".cempala", "c.db"), output_dir: join(root, ".cempala", "out") },
         agents: { ...env.cfg.agents, codex: { exec_command: [shim] } },
       };
-      const made = createWorktree(repo, "orphan00-task", worktreesDir(cfg));
+      const made = await createWorktree(repo, "orphan00-task", worktreesDir(cfg));
       if (!made.ok) throw new Error(made.error);
       const wt = made.worktree;
 

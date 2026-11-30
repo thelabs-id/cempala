@@ -118,6 +118,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   -- Immutable digest of a keyed request (see request-key.ts), compared on
   -- retry instead of columns other tools are allowed to rewrite.
   request_fingerprint TEXT,
+  -- The allowed_tools a dispatch ran with (sorted JSON array), or NULL for
+  -- none. A continuation inherits it and may only narrow it.
+  allowed_tools TEXT,
   output_file   TEXT,
   created_at    INTEGER NOT NULL,
   claimed_at    INTEGER,
@@ -206,6 +209,7 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   { table: "tasks", column: "pid_started_at", ddl: "ALTER TABLE tasks ADD COLUMN pid_started_at INTEGER" },
   { table: "tasks", column: "pid_start_token", ddl: "ALTER TABLE tasks ADD COLUMN pid_start_token TEXT" },
   { table: "tasks", column: "request_fingerprint", ddl: "ALTER TABLE tasks ADD COLUMN request_fingerprint TEXT" },
+  { table: "tasks", column: "allowed_tools", ddl: "ALTER TABLE tasks ADD COLUMN allowed_tools TEXT" },
 ];
 
 /**

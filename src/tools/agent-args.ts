@@ -678,7 +678,6 @@ export function resolveOpenCodeArgv(
   // That keeps short headless dispatches single-request and makes provider
   // failures surface sooner.
   const argv = [...a.exec_command, "--format", "json", "--title", ""];
-  if (a.model) argv.push("--model", a.model);
   // 2.x: a private server, so the policy in OPENCODE_CONFIG_CONTENT is read.
   if (rt.standalone) argv.push("--standalone");
   if (resumeSessionId) argv.push("--session", resumeSessionId);

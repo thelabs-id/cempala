@@ -129,9 +129,9 @@ describe("create_task request_key", () => {
   test("a retry returns the original task and delivers nothing new", withEnv(async (env) => {
     const cfg = cfgFor(env.cfg);
     const args = { description: "work", created_by: "claude", assigned_to: "codex", cwd, request_key: "t1" };
-    const first = createTask(env.db, cfg, args);
+    const first = await createTask(env.db, cfg, args);
     if (!first.ok) throw new Error(JSON.stringify(first));
-    const retry = createTask(env.db, cfg, args);
+    const retry = await createTask(env.db, cfg, args);
     if (!retry.ok) throw new Error(JSON.stringify(retry));
     expect(retry.data).toMatchObject({ status: "duplicate", task_id: first.data.task_id, deduplicated: true });
     expect(env.db.get<{ n: number }>(`SELECT count(*) n FROM tasks`)!.n).toBe(1);

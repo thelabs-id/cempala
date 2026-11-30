@@ -135,6 +135,19 @@ if (ARGS.includes("--unregister-opencode")) {
   process.exit(outcomes.some((o) => o.kind === "manual") ? 1 : 0);
 }
 
+// `--prune-opencode-legacy` — used by the installers after registering with
+// OpenCode 2.x: drops the 1.x-layout entry an older install left beside the
+// new one. Never fails the install: a file it cannot edit is reported and
+// left alone, and OpenCode 2.x reads that layout too.
+if (ARGS.includes("--prune-opencode-legacy")) {
+  const { pruneLegacyOpenCodeEntry } = await import("./register-opencode.ts");
+  for (const o of pruneLegacyOpenCodeEntry()) {
+    if (o.kind === "removed") process.stdout.write(`  ✓ removed the old OpenCode 1.x-layout cempala entry from ${o.path}\n`);
+    else if (o.kind === "manual") process.stdout.write(`  ! left an old OpenCode 1.x-layout cempala entry in ${o.path}: ${o.reason}\n`);
+  }
+  process.exit(0);
+}
+
 // `--remove-path-block <rc-file>...` — used by the uninstaller.
 //
 // The removal rule lives in the binary rather than in uninstall.sh because
@@ -226,6 +239,10 @@ function usage(): string {
     "                    config (~/.config/opencode/opencode.json[c]), keeping",
     "                    the file's comments and every other server. Registering",
     "                    has no flag here — the installer runs `opencode mcp add`.",
+    "",
+    "  cempala --prune-opencode-legacy",
+    "                    drop an old OpenCode 1.x-layout cempala entry that sits",
+    "                    beside a 2.x one (run by the installer after upgrading).",
     "",
     "  cempala --remove-path-block <rc-file>...",
     "                    strip the PATH export the installer added to a shell",
@@ -386,7 +403,7 @@ const TOOL_DEFS = [
     },
     required: ["task_id"],
   }),
-  tool("continue_task", "Send a follow-up turn to the SAME agent session a finished task ran in, so the agent keeps its context. Runs in the original task's agent and cwd (its worktree, for an isolated task) and is judged like any dispatch (denylist, trust boundary, one-hop, sandbox). It can never be looser than the original: allow_network and read_only default to the original's and may only narrow. Returns a dispatch result plus parent_task_id.", {
+  tool("continue_task", "Send a follow-up turn to the SAME agent session a finished task ran in, so the agent keeps its context. Runs in the original task's agent and cwd (its worktree, for an isolated task) and is judged like any dispatch (denylist, trust boundary, one-hop, sandbox). It can never be looser than the original: allow_network, read_only and allowed_tools default to the original's and may only narrow. Refused (session_busy) while another run of the same session is pending or running. Returns a dispatch result plus parent_task_id.", {
     type: "object",
     properties: {
       task_id: { type: "string", description: "The finished task to continue." },
@@ -396,7 +413,7 @@ const TOOL_DEFS = [
       request_key: { type: ["string", "null"], description: REQUEST_KEY_DESCRIPTION },
       allow_network: { type: ["boolean", "null"], description: "Default: the original task's. Cannot be turned on if the original ran without network." },
       read_only: { type: ["boolean", "null"], description: "Default: the original task's. Cannot be turned off if the original was read-only." },
-      allowed_tools: { type: ["array", "null"], items: { type: "string" }, description: "Narrows Claude's built-in tools by intersection." },
+      allowed_tools: { type: ["array", "null"], items: { type: "string" }, description: "Default: the original task's. Narrows Claude's built-in tools by intersection; cannot add a tool the original did not have." },
     },
     required: ["task_id", "prompt"],
   }),

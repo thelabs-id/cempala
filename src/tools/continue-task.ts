@@ -25,7 +25,8 @@ import { AGENT_IDS } from "../config.ts";
 import type { Result } from "./send-message.ts";
 import type { AgentId } from "./agent-args.ts";
 import { dispatch, type DispatchDuplicate, type DispatchOutput } from "./dispatch.ts";
-import { extractAgentSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
+import { findByRequestKey } from "./request-key.ts";
+import { extractAgentSessionId, isSafeSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
 
 export interface ContinueTaskInput {
   /** The finished task whose agent session to continue. */
@@ -59,6 +60,7 @@ interface Parent {
   worktree_repo: string | null;
   worktree_gitdir: string | null;
   worktree_removed_at: number | null;
+  allowed_tools: string | null;
 }
 
 export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskInput): Promise<Result<ContinueTaskOutput>> {
@@ -74,7 +76,8 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
 
   const parent = db.get<Parent>(
     `SELECT id, status, assigned_to, cwd, output_file, agent_session_id, network_enforcement, read_only_enforcement,
-            worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, worktree_removed_at
+            worktree_path, worktree_branch, worktree_base, worktree_repo, worktree_gitdir, worktree_removed_at,
+            allowed_tools
        FROM tasks WHERE id = ?`, [input.task_id]);
   if (!parent) return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
 
@@ -100,6 +103,9 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
       ?? extractAgentSessionId(agent, readCaptureTail(parent.output_file));
     if (sessionId) db.run(`UPDATE tasks SET agent_session_id = ? WHERE id = ?`, [sessionId, parent.id]);
   }
+  if (sessionId && !isSafeSessionId(sessionId)) {
+    return { ok: false, error: `the session id recorded for task ${parent.id} is not one cempala will pass to an agent; start a new task instead`, code: "not_resumable" };
+  }
   if (!sessionId) {
     return {
       ok: false,
@@ -107,6 +113,25 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
         (parent.output_file ? "" : " (its output was pruned or never captured)") +
         "; start a new task instead",
       code: "not_resumable",
+    };
+  }
+
+  // One run per session at a time. Two resumes of the same session would
+  // each append to it without seeing the other's turn (diverging histories),
+  // and in a worktree two agents would edit the same tree. Continuation rows
+  // carry the session id from the moment they are recorded, so an active one
+  // is visible here before its agent has printed anything.
+  const busy = db.get<{ id: string; status: string }>(
+    `SELECT id, status FROM tasks WHERE agent_session_id = ? AND status IN ('pending', 'claimed', 'running') LIMIT 1`,
+    [sessionId]);
+  // A keyed retry of a continuation already recorded goes on to dispatch,
+  // which answers it from that row (duplicate, or a key conflict).
+  const isRetry = typeof input.request_key === "string" && !!findByRequestKey(db, input.created_by, input.request_key);
+  if (busy && !isRetry) {
+    return {
+      ok: false,
+      error: `task ${busy.id} is already ${busy.status} in this agent session; wait for it (check_task) and continue that one`,
+      code: "session_busy",
     };
   }
 
@@ -128,6 +153,33 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
       code: "continuation_widens",
     };
   }
+  // The tool allowlist, likewise: inherited when omitted, and only ever
+  // narrowed. (A row recorded before this column existed has no list, which
+  // is read as "no allowlist was given" — what those builds enforced.)
+  let parentTools: string[] | null = null;
+  if (parent.allowed_tools !== null) {
+    try {
+      const v = JSON.parse(parent.allowed_tools);
+      if (Array.isArray(v) && v.every((t) => typeof t === "string")) parentTools = v;
+    } catch { /* fall through to the check below */ }
+    if (parentTools === null) {
+      return { ok: false, error: `task ${parent.id} has an unreadable allowed_tools record; start a new task instead`, code: "not_resumable" };
+    }
+  }
+  if (input.allowed_tools !== undefined && input.allowed_tools !== null && !Array.isArray(input.allowed_tools)) {
+    return { ok: false, error: `allowed_tools must be an array of strings (got ${typeof input.allowed_tools})`, code: "invalid_input" };
+  }
+  if (parentTools !== null && Array.isArray(input.allowed_tools)) {
+    const extra = input.allowed_tools.filter((t) => !parentTools!.includes(t));
+    if (extra.length > 0) {
+      return {
+        ok: false,
+        error: `task ${parent.id} ran with allowed_tools [${parentTools.join(", ")}]; a continuation cannot add ${extra.join(", ")} — start a new task for that`,
+        code: "continuation_widens",
+      };
+    }
+  }
+  const allowedTools = Array.isArray(input.allowed_tools) ? input.allowed_tools : parentTools;
   // An isolated task is continued in its own worktree — never silently
   // somewhere else. Once that worktree is gone, so is the place the session
   // worked in.
@@ -149,7 +201,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
     request_key: input.request_key,
     allow_network: allowNetwork,
     read_only: readOnly,
-    allowed_tools: input.allowed_tools,
+    allowed_tools: allowedTools,
   }, { resumeSessionId: sessionId, parentTaskId: parent.id, ...(wt ? { worktree: wt } : {}) });
   if (!r.ok) return r;
   return { ok: true, data: { ...r.data, parent_task_id: parent.id } };

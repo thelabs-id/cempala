@@ -89,7 +89,7 @@ describe("mailbox delivery", () => {
   test("a task assigned to a dispatchable agent actually runs it, and the row carries the result", async () => {
     const env = makeEnv();
     try {
-      const created = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const created = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "SENTINEL-WORK: review the thing",
         created_by: "opencode",
         assigned_to: "codex",
@@ -125,14 +125,14 @@ describe("mailbox delivery", () => {
     }
   }, 20_000);
 
-  test("the prompt denylist covers delivered tasks, which create_task alone never checked", () => {
+  test("the prompt denylist covers delivered tasks, which create_task alone never checked", async () => {
     // create_task validates the CWD; the prompt rules live with the code
     // that spawns. Now that a description can reach an agent, it has to
     // clear the same bar a dispatch prompt does — otherwise the mailbox
     // would be the way around the denylist.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "SENTINEL-WORK: tidy the box with sudo rm -rf /",
         created_by: "opencode",
         assigned_to: "codex",
@@ -152,7 +152,7 @@ describe("mailbox delivery", () => {
     }
   });
 
-  test("every reason a task is not delivered is named, and nothing is spawned", () => {
+  test("every reason a task is not delivered is named, and nothing is spawned", async () => {
     const env = makeEnv();
     const cfgT = { ...cfg, server: env.cfg.server };
     try {
@@ -163,7 +163,7 @@ describe("mailbox delivery", () => {
         ["unknown agent", { description: "w", created_by: "opencode", assigned_to: "gemini", cwd: homeCwd }, "agent_not_dispatchable"],
       ];
       for (const [label, input, reason] of cases) {
-        const r = createTask(env.db, cfgT, input);
+        const r = await createTask(env.db, cfgT, input);
         expect(r.ok).toBe(true);
         if (!r.ok) throw new Error(`${label}: unreachable`);
         if (!("delivery" in r.data)) throw new Error(`${label}: expected a delivery verdict`);
@@ -179,13 +179,13 @@ describe("mailbox delivery", () => {
     }
   });
 
-  test("an assignee whose CLI is not installed is queued, not failed", () => {
+  test("an assignee whose CLI is not installed is queued, not failed", async () => {
     // The distinction is what makes it recoverable: a queued task can
     // still be claimed by hand, while a failed one reads as work that was
     // attempted and went wrong.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, {
+      const r = await createTask(env.db, {
         ...cfg,
         server: env.cfg.server,
         agents: { ...cfg.agents, codex: { exec_command: ["cempala-no-such-cli-xyz"] } },
@@ -221,7 +221,7 @@ describe("mailbox delivery — per-agent policy", () => {
     for (const [agent, expected] of cases) {
       const env = makeEnv();
       try {
-        const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+        const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
           description: "SENTINEL-WORK: go",
           // Never the assignee itself — a task an agent files for itself
           // is a note, not a handoff, and is deliberately not delivered.
@@ -253,7 +253,7 @@ describe("mailbox delivery — races and failures", () => {
     try {
       const slow = join(scriptsDir, "slow-agent.js");
       writeFileSync(slow, `setTimeout(() => { console.log(JSON.stringify({ result: "AGENT STDOUT" })); }, 400);`);
-      const r = createTask(env.db, {
+      const r = await createTask(env.db, {
         ...cfg, server: env.cfg.server,
         agents: { ...cfg.agents, codex: { exec_command: [process.execPath, slow] } },
       }, { description: "work", created_by: "opencode", assigned_to: "codex", cwd: homeCwd });
@@ -298,7 +298,7 @@ describe("mailbox delivery — races and failures", () => {
         ...cfg, server: env.cfg.server,
         agents: { ...cfg.agents, codex: { exec_command: [process.execPath, lingering] } },
       };
-      const queued = createTask(env.db, cfgT, {
+      const queued = await createTask(env.db, cfgT, {
         description: "long one", created_by: "opencode", assigned_to: "codex",
         cwd: homeCwd, deliver: false,
       });
@@ -355,7 +355,7 @@ describe("mailbox delivery — races and failures", () => {
     // rather than run work somebody else has taken.
     const env = makeEnv();
     try {
-      const queued = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const queued = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "work", created_by: "opencode", assigned_to: "codex", cwd: homeCwd, deliver: false,
       });
       expect(queued.ok).toBe(true);
@@ -380,13 +380,13 @@ describe("mailbox delivery — races and failures", () => {
     }
   }, 20_000);
 
-  test("a spawn that fails is reported as a failed delivery, never as a task still waiting", () => {
+  test("a spawn that fails is reported as a failed delivery, never as a task still waiting", async () => {
     // `Bun.which` proves an executable resolves; it does not prove the
     // spawn succeeds. Coercing this to `queued` would describe a task
     // nobody will ever pick up as one waiting to be picked up.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "work", created_by: "opencode", assigned_to: "codex",
         // Inside the trust boundary, but not on disk — Bun.spawn refuses.
         cwd: join(trustRoot, "no-such-workspace"),
@@ -401,7 +401,7 @@ describe("mailbox delivery — races and failures", () => {
     }
   });
 
-  test("an unsafe description is refused before the user is asked to approve a path for it", () => {
+  test("an unsafe description is refused before the user is asked to approve a path for it", async () => {
     // dispatch checks the prompt first precisely so a request that is
     // going to be refused never produces an approval prompt — an approval
     // the user grants and that then sits in the database grounded in
@@ -411,7 +411,7 @@ describe("mailbox delivery — races and failures", () => {
     try {
       const outside = mkdtempSync(join(tmpdir(), "cempala-outside-"));
       try {
-        const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+        const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
           description: "tidy up with sudo rm -rf /",
           created_by: "opencode", assigned_to: "codex",
           cwd: outside, // outside the trust root → would be needs_approval
@@ -427,7 +427,7 @@ describe("mailbox delivery — races and failures", () => {
     }
   });
 
-  test("a delivered agent's own tasks are recorded, not delivered again", () => {
+  test("a delivered agent's own tasks are recorded, not delivered again", async () => {
     // A delivers to B; B, reading a description that asks it to involve A,
     // delivers back. Each hop spends real provider quota and looks
     // reasonable from inside any single step, so the chain is stopped from
@@ -437,7 +437,7 @@ describe("mailbox delivery — races and failures", () => {
     const prior = process.env[DELIVERY_DEPTH_ENV];
     try {
       process.env[DELIVERY_DEPTH_ENV] = "1";
-      const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "and now you do one too", created_by: "codex", assigned_to: "claude", cwd: homeCwd,
       });
       expect(r.ok).toBe(true);
@@ -455,13 +455,13 @@ describe("mailbox delivery — races and failures", () => {
     }
   });
 
-  test("an unreadable depth marker stops delivery rather than permitting it", () => {
+  test("an unreadable depth marker stops delivery rather than permitting it", async () => {
     const env = makeEnv();
     const prior = process.env[DELIVERY_DEPTH_ENV];
     try {
       process.env[DELIVERY_DEPTH_ENV] = "not-a-number";
       expect(deliveryDepth()).toBeGreaterThanOrEqual(1);
-      const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "work", created_by: "codex", assigned_to: "claude", cwd: homeCwd,
       });
       expect(r.ok).toBe(true);
@@ -493,7 +493,7 @@ describe("what policy judged is what runs", () => {
         ...cfg, server: env.cfg.server,
         agents: { ...cfg.agents, codex: { exec_command: [process.execPath, judged] } },
       };
-      const queued = createTask(env.db, mutable, {
+      const queued = await createTask(env.db, mutable, {
         description: "w", created_by: "opencode", assigned_to: "codex", cwd: homeCwd, deliver: false,
       });
       expect(queued.ok).toBe(true);
@@ -525,7 +525,7 @@ describe("what policy judged is what runs", () => {
     const env = makeEnv();
     const cfgT = { ...cfg, server: env.cfg.server };
     try {
-      const queued = createTask(env.db, cfgT, {
+      const queued = await createTask(env.db, cfgT, {
         description: "w", created_by: "opencode", assigned_to: "codex", cwd: homeCwd, deliver: false,
       });
       expect(queued.ok).toBe(true);
@@ -561,7 +561,7 @@ describe("what policy judged is what runs", () => {
 });
 
 describe("mailbox announcement (inbox)", () => {
-  test("work left for an agent is visible to it, and disappears once it is no longer waiting", () => {
+  test("work left for an agent is visible to it, and disappears once it is no longer waiting", async () => {
     const env = makeEnv();
     const cfgT = { ...cfg, server: env.cfg.server };
     try {
@@ -572,7 +572,7 @@ describe("mailbox announcement (inbox)", () => {
 
       // A task for a non-dispatchable agent is exactly the case delivery
       // cannot help with — this is the only way it ever gets noticed.
-      const queued = createTask(env.db, cfgT, {
+      const queued = await createTask(env.db, cfgT, {
         description: "review this", created_by: "opencode", assigned_to: "gemini", cwd: homeCwd,
       });
       expect(queued.ok).toBe(true);
@@ -608,7 +608,7 @@ describe("mailbox announcement (inbox)", () => {
     // invite a second agent to pick up work already in progress.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, { ...cfg, server: env.cfg.server }, {
+      const r = await createTask(env.db, { ...cfg, server: env.cfg.server }, {
         description: "SENTINEL-WORK: go", created_by: "opencode", assigned_to: "codex", cwd: homeCwd,
       });
       expect(r.ok).toBe(true);
