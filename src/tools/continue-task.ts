@@ -26,6 +26,7 @@ import type { Result } from "./send-message.ts";
 import type { AgentId } from "./agent-args.ts";
 import { dispatch, type DispatchDuplicate, type DispatchOutput } from "./dispatch.ts";
 import { findByRequestKey } from "./request-key.ts";
+import { sessionLiveRun, sessionLiveMessage } from "./session-liveness.ts";
 import { extractAgentSessionId, isSafeSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
 
 export interface ContinueTaskInput {
@@ -138,6 +139,20 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
       error: `task ${busy.id} is already ${busy.status} in this agent session; wait for it (check_task) and continue that one`,
       code: "session_busy",
     };
+  }
+  // A settled row is not proof its agent has exited: a run is settled from
+  // its final output event, and an agent can call complete_task and carry
+  // on. While an earlier run's agent is certainly still alive, it still
+  // holds the session (see session-liveness.ts). This early answer records
+  // nothing; dispatch asks again and reserves only if the session has not
+  // changed since, which is the check that cannot go stale.
+  if (!isRetry) {
+    const { live } = await sessionLiveRun(db, sessionId, parent.id);
+    // Looked up again: the live agent may be this request's own original
+    // attempt, recorded while this retry was probing — dispatch then answers
+    // it as the duplicate it is.
+    const nowRetry = typeof input.request_key === "string" && !!findByRequestKey(db, input.created_by, input.request_key);
+    if (live && !nowRetry) return { ok: false, error: sessionLiveMessage(live), code: "session_busy" };
   }
 
   // Never looser than the original. Its network and read-only state are

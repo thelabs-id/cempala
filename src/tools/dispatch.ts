@@ -42,6 +42,7 @@ import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processSt
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
+import { sessionLiveRun, sessionLiveMessage, sessionSnapshot } from "./session-liveness.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, isActiveSessionCollision, requestFingerprint, keyedWorktree } from "./request-key.ts";
 import { commonGitDir, createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
@@ -141,7 +142,16 @@ export interface DispatchContinuation {
    * remove_worktree knows the worktree is still in use.
    */
   worktree?: Worktree;
+  /**
+   * How many times this request has started over because its session
+   * changed between the liveness probe and the reservation. Set only by
+   * dispatch itself; bounded so a busy session cannot loop forever.
+   */
+  reserveAttempt?: number;
 }
+
+/** How many times a continuation starts over on a changed session before answering session_busy. */
+const MAX_RESERVE_ATTEMPTS = 5;
 
 /** Where worktree-isolated tasks get their worktrees: beside the database. */
 export function worktreesDir(cfg: AppConfig): string {
@@ -452,6 +462,43 @@ export async function dispatch(
   const duplicate = answerDuplicate();
   if (duplicate) return duplicate;
 
+  // A continuation asks whether an earlier run's agent outlived its settled
+  // row (session-liveness.ts) BEFORE anything else it decides — the
+  // worktree checks and the trust-boundary verdict below are then made
+  // after this await, never carried across it. The answer reads OS state,
+  // so it comes with a snapshot of the session's rows; the row is inserted
+  // only in an immediate transaction that finds that snapshot unchanged,
+  // and if it changed the whole request starts over. Until then nothing is
+  // recorded — no provisional row that could be claimed, matched by a
+  // retry's key, or left pending by a server that exits mid-probe — and a
+  // refusal records no row, like continue_task's early session_busy.
+  let sessionProbe: string | null = null;
+  // Nothing has been recorded when this is called, so starting over is the
+  // same request again — every check, the trust boundary included, made
+  // afresh. Bounded, so a session that keeps changing gets an answer.
+  const restartContinuation = (): Promise<Result<DispatchOutput | DispatchDuplicate>> | Result<DispatchOutput | DispatchDuplicate> => {
+    const attempt = (continuation?.reserveAttempt ?? 0) + 1;
+    if (!continuation || attempt >= MAX_RESERVE_ATTEMPTS) {
+      return answerDuplicate() ?? {
+        ok: false,
+        error: "this agent session or its directory kept changing while cempala checked whether an earlier run is still going; wait for it (list_tasks, check_task) and continue",
+        code: "session_busy",
+      };
+    }
+    return dispatch(db, cfg, input, { ...continuation, reserveAttempt: attempt });
+  };
+  if (continuation) {
+    const { live, snapshot } = await sessionLiveRun(db, continuation.resumeSessionId, continuation.parentTaskId);
+    // The live agent may be this very request's original attempt, started
+    // while this retry was probing: then the answer is its recorded one.
+    if (live) return answerDuplicate() ?? { ok: false, error: sessionLiveMessage(live), code: "session_busy" };
+    sessionProbe = snapshot;
+    // The requested directory was resolved before the await. If it resolves
+    // somewhere else now (a symlink retargeted meanwhile), start over, so
+    // the checks below and the launch all use where it points now.
+    if (canonicalize(input.cwd) !== validatedCwd) return restartContinuation();
+  }
+
   // A continuation into an existing worktree. After the duplicate lookup, so
   // a keyed retry of a continuation that already ran still gets its
   // recorded answer once the worktree has been cleaned up.
@@ -615,7 +662,16 @@ export async function dispatch(
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) { await discardFresh(); return sessionTaken ? sessionBusy() : lostRace(); }
+  // A continuation's reservation: only if the session is as it was probed
+  // (see the probe above).
+  if (continuation && sessionProbe !== null) {
+    const probed = sessionProbe;
+    const outcome = db.txImmediate(() =>
+      sessionSnapshot(db, continuation.resumeSessionId, continuation.parentTaskId) !== probed ? "changed"
+        : record("pending", null, false) ? "reserved" : "lost");
+    if (outcome === "lost") { await discardFresh(); return sessionTaken ? sessionBusy() : lostRace(); }
+    if (outcome === "changed") { await discardFresh(); return restartContinuation(); }
+  } else if (!record("pending", null, false)) { await discardFresh(); return sessionTaken ? sessionBusy() : lostRace(); }
   // A continuation into an existing worktree: now that this row exists (and
   // so counts as the worktree being in use), make sure no removal claimed
   // the worktree before it did — see claimWorktreeRemoval. Either the claim
