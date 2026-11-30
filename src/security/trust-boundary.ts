@@ -21,7 +21,7 @@
 //   5. Otherwise → needs_approval.
 
 import { homedir } from "node:os";
-import { canonicalize, isInside, isStrictAncestorOf } from "./paths.ts";
+import { canonicalize, isInside, isStrictAncestorOf, isStrictAncestorByIdentity } from "./paths.ts";
 import { effectivePathDenylist, matchPathDenylist } from "./denylist.ts";
 
 export type TrustVerdict =
@@ -64,7 +64,7 @@ export function evaluateTrustBoundary(input: TrustBoundaryInput): TrustVerdict {
   //    a subpath; please narrow it" vs. "this cwd is outside your home
   //    directory").
   for (const root of input.pathDenylist) {
-    if (isStrictAncestorOf(cwdCanonical, root)) {
+    if (isStrictAncestorOf(cwdCanonical, root) || isStrictAncestorByIdentity(cwdCanonical, root)) {
       return { kind: "needs_approval", path: cwdCanonical, reason: "ancestor_of_denylist" };
     }
   }
@@ -107,7 +107,9 @@ export function canApprove(
     return { ok: false, reason: "denylist", root: denylistHit };
   }
   for (const root of pathDenylist) {
-    if (isStrictAncestorOf(canonical, root)) {
+    // By identity too: approving \\localhost\c$\Users\me would contain
+    // ~/.ssh under another name.
+    if (isStrictAncestorOf(canonical, root) || isStrictAncestorByIdentity(canonical, root)) {
       return { ok: false, reason: "contains_denylist", root };
     }
   }

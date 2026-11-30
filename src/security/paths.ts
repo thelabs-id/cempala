@@ -37,6 +37,7 @@ export function canonicalize(p: string): string {
   let abs = expandHome(p);
   abs = ensureAbsolute(abs);
   abs = normalize(abs);
+  if (platform === "win32") abs = normalize(stripWin32Trailing(abs));
 
   // Walk up until we find a real path; canonicalize the prefix and tack
   // the unresolved tail back on. Avoids realpathSync throwing for not-yet-
@@ -133,6 +134,81 @@ export function isStrictAncestorOf(X: string, Y: string): boolean {
   const cy = canonicalize(Y);
   if (cx === cy) return false; // not strict
   return isInside(cy, cx);
+}
+
+/**
+ * Windows drops trailing dots and spaces from path components when it opens
+ * a path: `…\.ssh.` and `…\.ssh ` ARE `…\.ssh` to it (measured: an agent
+ * started there lands inside). The filesystem calls here do not strip them,
+ * so such a path looked like a not-yet-existing sibling and was not a
+ * denylist hit — and, sitting inside the home directory, was allowed
+ * outright. Measured on 0.8.0.
+ *
+ * Windows strips every trailing dot and space from the LAST component and
+ * one trailing dot from the others. All of them are stripped from every
+ * component here, a superset: it can only make more paths match, never
+ * fewer. A component made only of dots and spaces is dropped — read as
+ * "stay here", which is the safe reading whichever way Windows takes it.
+ * The UNC host and share names, and `.`/`..`, are left alone.
+ */
+function stripWin32Trailing(p: string): string {
+  const parts = p.split("\\");
+  const first = p.startsWith("\\\\") ? 4 : 1; // "", "", host, share — or the drive
+  for (let i = first; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (part === "." || part === "..") continue;
+    parts[i] = part.replace(/[. ]+$/, "");
+  }
+  return parts.join("\\");
+}
+
+/**
+ * The file's identity — volume and file ID — or null when it cannot be
+ * read or carries none. Two names for one directory (an admin share such as
+ * `\\localhost\c$\…`, a mount, any alias still to be discovered) have the
+ * same identity: measured identical through every local share form, any
+ * host name or case. A file ID of 0 (some filesystems) identifies nothing.
+ */
+function identityOf(p: string): string | null {
+  try {
+    const s = statSync(p, { bigint: true });
+    return s.ino === 0n ? null : `${s.dev}:${s.ino}`;
+  } catch { return null; }
+}
+
+/** The identities of `p` and every existing ancestor, nearest first. */
+function identityChain(p: string): string[] {
+  const out: string[] = [];
+  let cur = p;
+  for (let i = 0; i < 256; i++) {
+    const id = identityOf(cur);
+    if (id) out.push(id);
+    const up = dirname(cur);
+    if (up === cur) break;
+    cur = up;
+  }
+  return out;
+}
+
+/**
+ * Containment by IDENTITY: `X` is inside `Y` when `X` or one of its
+ * ancestors is the same directory as `Y`, whatever either is called.
+ * Used alongside the name-based `isInside` by the denylist, so that no
+ * alias of a denylisted root — however it is spelled — gets past it.
+ * False when `Y` does not exist (a root that is not there has no alias).
+ */
+export function isInsideByIdentity(X: string, Y: string): boolean {
+  const root = identityOf(Y);
+  if (!root) return false;
+  return identityChain(X).includes(root);
+}
+
+/** The identity counterpart of `isStrictAncestorOf`: `X` contains `Y`. */
+export function isStrictAncestorByIdentity(X: string, Y: string): boolean {
+  const self = identityOf(X);
+  if (!self) return false;
+  const chain = identityChain(Y);
+  return chain.length > 1 && chain.slice(1).includes(self);
 }
 
 /**

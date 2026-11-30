@@ -17,7 +17,7 @@
 import { homedir } from "node:os";
 import { platform } from "node:process";
 import { join, normalize, isAbsolute } from "node:path";
-import { isInside, canonicalize } from "./paths.ts";
+import { isInside, isInsideByIdentity, canonicalize } from "./paths.ts";
 
 /** Per-OS path baseline, relative to homedir() unless noted. */
 const PATH_BASELINE_RELATIVE: Record<string, string[]> = {
@@ -163,6 +163,13 @@ export function matchPathDenylist(
 ): string | null {
   for (const root of effective) {
     if (isInside(cwd, root)) return root;
+  }
+  // By identity too: a name the canonicalizer cannot map back (an admin
+  // share such as \\localhost\c$\…, measured to reach the same directory)
+  // is still the denylisted directory. Checked after the name test, which
+  // answers almost every call without touching the disk again.
+  for (const root of effective) {
+    if (isInsideByIdentity(cwd, root)) return root;
   }
   return null;
 }
