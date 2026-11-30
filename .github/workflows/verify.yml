@@ -171,3 +171,10 @@ jobs:
       - name: Smoke test on matching hardware
         shell: bash
         run: bash scripts/smoke-test.sh "dist/${{ matrix.asset }}"
+      # install.ps1 against the same artifact, in Windows PowerShell 5.1 (what
+      # `irm | iex` runs), on both Windows architectures. Sandboxed: it never
+      # writes the runner's real user PATH.
+      - name: Installer tests (install.ps1)
+        if: startsWith(matrix.os, 'windows')
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-install.ps1 -Binary "dist/${{ matrix.asset }}"

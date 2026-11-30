@@ -28,8 +28,13 @@ $ErrorActionPreference = "Stop"
 # running under emulation on an ARM64 machine reports PROCESSOR_ARCHITECTURE
 # = AMD64. That would only mean the (working, emulated) x64 build, so when
 # the OS cannot be asked the environment variable is the fallback.
-$osArch = $null
-try { $osArch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture } catch { }
+#
+# $env:CEMPALA_INSTALL_ARCH (x64 or arm64) overrides the detection: to install
+# the x64 build on an ARM64 machine on purpose, and for scripts/test-install.ps1.
+$osArch = $env:CEMPALA_INSTALL_ARCH
+if (-not $osArch) {
+  try { $osArch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture } catch { }
+}
 if (-not $osArch) { $osArch = $env:PROCESSOR_ARCHITECTURE }
 switch ($osArch) {
   "X64"    { $arch = "x64"; break }
@@ -157,15 +162,30 @@ try {
 
   # Read the current user PATH, drop any entry pointing at the old AppData
   # location, then prepend our bin dir and persist.
-  $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+  #
+  # $env:CEMPALA_INSTALL_USER_PATH_FILE is for scripts/test-install.ps1 ONLY:
+  # it keeps the "user PATH" in a file, so the test suite never writes the
+  # real one in the registry of whoever runs it.
+  function Get-UserPath {
+    if ($env:CEMPALA_INSTALL_USER_PATH_FILE) {
+      if (Test-Path $env:CEMPALA_INSTALL_USER_PATH_FILE) { return [string](Get-Content -Raw $env:CEMPALA_INSTALL_USER_PATH_FILE).Trim() }
+      return ""
+    }
+    return [Environment]::GetEnvironmentVariable("Path", "User")
+  }
+  function Set-UserPath([string]$value) {
+    if ($env:CEMPALA_INSTALL_USER_PATH_FILE) { Set-Content -Path $env:CEMPALA_INSTALL_USER_PATH_FILE -Value $value -Encoding utf8; return }
+    [Environment]::SetEnvironmentVariable("Path", $value, "User")
+  }
+  $userPath = Get-UserPath
   if (-not $userPath) { $userPath = "" }
   $entries = @($userPath -split ';' | Where-Object { $_ -ne "" -and $_ -ne $legacyBin })
   if ($entries -notcontains $binDir) {
     $newUserPath = (@($binDir) + $entries) -join ';'
-    [Environment]::SetEnvironmentVariable("Path", $newUserPath, "User")
+    Set-UserPath $newUserPath
     Write-Host "-> added $binDir to user PATH (restart shells to take effect)"
   } elseif (($entries -join ';') -ne $userPath) {
-    [Environment]::SetEnvironmentVariable("Path", ($entries -join ';'), "User")
+    Set-UserPath ($entries -join ';')
     Write-Host "-> user PATH already contains $binDir (removed the stale entry)"
   } else {
     Write-Host "-> user PATH already contains $binDir"
