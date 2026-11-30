@@ -27,6 +27,7 @@ import { listTasks } from "./tools/list-tasks.ts";
 import { cancelTask } from "./tools/cancel-task.ts";
 import { continueTask } from "./tools/continue-task.ts";
 import { removeTaskWorktree } from "./tools/remove-worktree.ts";
+import { diffWorktree } from "./tools/diff-worktree.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks, pruneOutputs, pruneWorktrees } from "./reaper.ts";
@@ -418,6 +419,15 @@ const TOOL_DEFS = [
     },
     required: ["task_id", "prompt"],
   }),
+  tool("diff_worktree", "Show what a worktree-isolated task changed: the net change from the commit its worktree started from to what is there now - its commits, its uncommitted edits and new files it has not added - with each file's status, line counts and whether it is still uncommitted, plus the commits made. Read-only and meant to be safe while the task runs: it reads through a private copy of the index (no lock on the agent's), so the answer is close to, but not exactly, one moment. Untracked files are read only for a patch, never through a link. Once the worktree is removed, shows what was committed on its branch (source: \"branch\"). Never runs repository-configured diff programs, filters or fetches.", {
+    type: "object",
+    properties: {
+      task_id: { type: "string" },
+      include_patch: { type: ["boolean", "null"], description: "Also return a unified patch (untracked files included, each against an empty file)." },
+      max_patch_chars: { type: ["number", "null"], description: "Cap on the patch, in characters. Default 20000, at most 200000; patch_truncated says when it was cut." },
+    },
+    required: ["task_id"],
+  }),
   tool("remove_worktree", "Remove the git worktree a worktree-isolated task ran in. Refuses while the task is active, and refuses a worktree with uncommitted changes unless force. The task's branch is kept unless delete_branch, and even then only deleted if merged, unless force.", {
     type: "object",
     properties: {
@@ -644,6 +654,8 @@ async function dispatchCall(name: string, args: Record<string, unknown>, db: DB,
       return cancelTask(db, args as unknown as Parameters<typeof cancelTask>[1]);
     case "continue_task":
       return continueTask(db, cfg, args as unknown as Parameters<typeof continueTask>[2]);
+    case "diff_worktree":
+      return diffWorktree(db, args as unknown as Parameters<typeof diffWorktree>[1]);
     case "remove_worktree":
       return removeTaskWorktree(db, args as unknown as Parameters<typeof removeTaskWorktree>[1]);
     case "approve_path":
