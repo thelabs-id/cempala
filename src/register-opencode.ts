@@ -67,7 +67,32 @@ export function unregisterFromOpenCode(opts: { configPath?: string } = {}): Unre
   return present.map((path) => unregisterFromFile(path));
 }
 
+/**
+ * Remove the 1.x-layout entry (`mcp.cempala`) from every OpenCode config
+ * that ALSO holds the 2.x one (`mcp.servers.cempala`) — what an install by
+ * an older cempala, upgraded on OpenCode 2.x, leaves behind. Both point at
+ * the same binary and 2.x folds them into one server by name, so the old one
+ * is dead weight that the next uninstall or a hand edit has to reckon with.
+ * A config with only the legacy entry keeps it: that is a 1.x registration,
+ * and still the live one.
+ */
+export function pruneLegacyOpenCodeEntry(opts: { configPath?: string } = {}): UnregisterOutcome[] {
+  const candidates = opts.configPath ? [opts.configPath] : openCodeConfigCandidates();
+  return candidates.filter((p) => existsSync(p)).map((path) => editFile(path, pruneLegacyServerEntry, "cempala --prune-opencode-legacy"));
+}
+
+/** Cut `mcp.<key>` only when `mcp.servers.<key>` is also present; see pruneLegacyOpenCodeEntry. */
+export function pruneLegacyServerEntry(text: string, key: string): EditResult {
+  const nested = removeServerEntryAt(text, key, "servers");
+  if (nested.kind !== "removed") return nested.kind === "unparseable" ? nested : { kind: "absent" };
+  return removeServerEntryAt(text, key, null);
+}
+
 function unregisterFromFile(path: string): UnregisterOutcome {
+  return editFile(path, removeServerEntry, "cempala --unregister-opencode");
+}
+
+function editFile(path: string, edit: (text: string, key: string) => EditResult, remedy: string): UnregisterOutcome {
   const snippet = `Remove the "${SERVER_KEY}" entry from "mcp" in ${path}`;
 
   const lock = acquireLock(path);
@@ -77,7 +102,7 @@ function unregisterFromFile(path: string): UnregisterOutcome {
     return {
       kind: "manual",
       path,
-      reason: lockFailureReason(path, "cempala --unregister-opencode"),
+      reason: lockFailureReason(path, remedy),
       snippet,
     };
   }
@@ -90,7 +115,7 @@ function unregisterFromFile(path: string): UnregisterOutcome {
       return { kind: "manual", path, reason: `could not read the file (${errMsg(err)})`, snippet };
     }
 
-    const result = removeServerEntry(text, SERVER_KEY);
+    const result = edit(text, SERVER_KEY);
     if (result.kind === "absent") return { kind: "absent", path };
     if (result.kind === "unparseable") {
       // A file we cannot scan AND that never mentions our key holds no

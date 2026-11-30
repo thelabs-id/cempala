@@ -30,7 +30,7 @@ import type { RecordVerdict, ExecutableVerdict } from "./dispatch.ts";
 import type { AgentId, NetworkEnforcement } from "./agent-args.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
 import { resolveExecutable } from "../platform/spawn.ts";
-import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint } from "./request-key.ts";
+import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, requestFingerprint, keyedWorktree } from "./request-key.ts";
 
 export interface CreateTaskInput {
   description: string;
@@ -127,13 +127,13 @@ export type CreateTaskOutput =
   | { status: "needs_approval"; path: string; task_id: string; reason: "outside_home" | "ancestor_of_denylist"; deduplicated?: true }
   // A retry: the task originally recorded under its `request_key`, as it
   // stands now. A distinct status, so it is never mistaken for a fresh task.
-  | { status: "duplicate"; task_status: string; task_id: string; cwd: string; deduplicated: true; result: string | null };
+  | { status: "duplicate"; task_status: string; task_id: string; cwd: string; deduplicated: true; result: string | null; worktree?: WorktreeInfo };
 
-export function createTask(
+export async function createTask(
   db: DB,
   cfg: AppConfig,
   input: CreateTaskInput,
-): Result<CreateTaskOutput> {
+): Promise<Result<CreateTaskOutput>> {
   if (!input.description || !input.created_by || !input.cwd) {
     return { ok: false, error: "description, created_by, and cwd are required", code: "invalid_input" };
   }
@@ -256,6 +256,7 @@ export function createTask(
       data: {
         status: "duplicate", task_status: existing.status, task_id: existing.task_id, cwd: existing.path,
         deduplicated: true, result: existing.result,
+        ...keyedWorktree(existing),
       },
     };
   };
@@ -268,7 +269,7 @@ export function createTask(
   let worktree: Worktree | null = null;
   const originCwd = validatedCwd;
   if (input.isolation === "worktree") {
-    const prep = prepareWorktree(db, cfg, validatedCwd, id);
+    const prep = await prepareWorktree(db, cfg, validatedCwd, id);
     if (prep.kind === "failed") {
       const why = `worktree isolation failed: ${prep.error}`;
       try {
@@ -291,9 +292,9 @@ export function createTask(
   const worktreeInfo = worktree ? { path: worktree.path, branch: worktree.branch, base: worktree.base } : undefined;
   // A worktree made for this call that no row will ever point at — refused
   // after all, or beaten by a retry — is removed again; see dispatch.
-  const discardFresh = () => {
+  const discardFresh = async () => {
     if (!worktree) return;
-    discardWorktree(worktree);
+    await discardWorktree(worktree);
     worktree = null;
     validatedCwd = originCwd;
   };
@@ -352,12 +353,12 @@ export function createTask(
     answerDuplicate() ?? { ok: false, error: "request_key collided but no task holds it", code: "invalid_state" };
 
   if (verdict.kind === "rejected") {
-    discardFresh();
+    await discardFresh();
     if (!record("rejected", verdict.record, true)) return lostRace();
     return { ok: false, error: verdict.error, code: verdict.code };
   }
   if (verdict.kind === "needs_approval") {
-    discardFresh();
+    await discardFresh();
     if (!record("needs_approval", null, false)) return lostRace();
     return {
       ok: true,
@@ -366,7 +367,7 @@ export function createTask(
       data: { status: "needs_approval", path: validatedCwd, task_id: id, reason: verdict.reason },
     };
   }
-  if (!record("pending", null, false)) { discardFresh(); return lostRace(); }
+  if (!record("pending", null, false)) { await discardFresh(); return lostRace(); }
 
   // Allowed. The row exists and is claimable; now try to DELIVER it.
   if (why) {

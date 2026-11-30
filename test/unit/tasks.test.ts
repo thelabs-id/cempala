@@ -19,11 +19,11 @@ const HOME = homedir();
 const HOME_CWD = join(HOME, "projects", "test-proj");
 const OUTSIDE_CWD = join(HOME, "..", "external", "client-x");
 
-describe("create_task (FR-3)", () => {
-  test("a path under home stays pending", () => {
+describe("create_task (FR-3)", async () => {
+  test("a path under home stays pending", async () => {
     const env = makeEnv();
     try {
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "do thing",
         created_by: "claude",
         cwd: HOME_CWD,
@@ -33,14 +33,14 @@ describe("create_task (FR-3)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("P1: wrong-type `assigned_to` is rejected (not silently coerced to agent id)", () => {
+  test("P1: wrong-type `assigned_to` is rejected (not silently coerced to agent id)", async () => {
     // The schema advertises `["string", "null"]` but the MCP wire
     // format doesn't enforce it. A wrong type would either be
     // silently dropped (number `0`, boolean `false`) or coerced
     // into a misleading string. The handler now rejects.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "x",
         created_by: "claude",
         cwd: HOME_CWD,
@@ -54,13 +54,13 @@ describe("create_task (FR-3)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("P1: empty-string `assigned_to` is rejected (not silently FK-errored)", () => {
+  test("P1: empty-string `assigned_to` is rejected (not silently FK-errored)", async () => {
     // The `if (input.assigned_to)` truthy check would skip
     // `ensureAgent("")` and the FK insert would fail with FOREIGN KEY
     // constraint. We now reject at the type-check stage.
     const env = makeEnv();
     try {
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "x",
         created_by: "claude",
         cwd: HOME_CWD,
@@ -74,10 +74,10 @@ describe("create_task (FR-3)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("AC-3: a denylisted path is rejected (ok:false, code=denylist, task row recorded)", () => {
+  test("AC-3: a denylisted path is rejected (ok:false, code=denylist, task row recorded)", async () => {
     const env = makeEnv();
     try {
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "do thing",
         created_by: "claude",
         cwd: join(HOME, ".ssh"),
@@ -91,10 +91,10 @@ describe("create_task (FR-3)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("FR-11b: a path outside home and not approved is needs_approval (ok=true, not an error)", () => {
+  test("FR-11b: a path outside home and not approved is needs_approval (ok=true, not an error)", async () => {
     const env = makeEnv();
     try {
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "do thing",
         created_by: "claude",
         cwd: OUTSIDE_CWD,
@@ -104,22 +104,22 @@ describe("create_task (FR-3)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("after approve_path, a previously needs_approval path is allowed (AC-9)", () => {
+  test("after approve_path, a previously needs_approval path is allowed (AC-9)", async () => {
     const env = makeEnv();
     try {
       // First: needs_approval
-      const r1 = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
+      const r1 = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
       expect(r1.ok && r1.data.status).toBe("needs_approval");
       // Approve
       const r2 = approvePath(env.db, env.cfg, { agent_id: "claude", path: OUTSIDE_CWD });
       expect(r2.ok).toBe(true);
       // Retry
-      const r3 = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
+      const r3 = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
       expect(r3.ok && r3.data.status).toBe("pending");
     } finally { env.cleanup(); }
   });
 
-  test("FR / P2: tasks.cwd is persisted as the canonical path, not the raw input", () => {
+  test("FR / P2: tasks.cwd is persisted as the canonical path, not the raw input", async () => {
     const env = makeEnv();
     try {
       // Caller passes a tilde-prefixed path. The DB row should store
@@ -127,7 +127,7 @@ describe("create_task (FR-3)", () => {
       // canonical form is case-folded (path comparison is
       // case-insensitive on that platform); on POSIX it preserves
       // case. We compare case-insensitively on Windows to absorb that.
-      const r = createTask(env.db, env.cfg, {
+      const r = await createTask(env.db, env.cfg, {
         description: "x",
         created_by: "claude",
         cwd: "~/.cempala-test-cwd-canonical",
@@ -148,20 +148,20 @@ describe("create_task (FR-3)", () => {
 });
 
 describe("claim_task (FR-4)", () => {
-  test("claims a pending task", () => {
+  test("claims a pending task", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup failed");
       const r = claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       expect(r.ok).toBe(true);
     } finally { env.cleanup(); }
   });
 
-  test("a second claim on the same task fails (not pending anymore)", () => {
+  test("a second claim on the same task fails (not pending anymore)", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup failed");
       const r1 = claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       expect(r1.ok).toBe(true);
@@ -171,10 +171,10 @@ describe("claim_task (FR-4)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("claiming a needs_approval task is invalid_state (not pending)", () => {
+  test("claiming a needs_approval task is invalid_state (not pending)", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: OUTSIDE_CWD });
       if (!c.ok || c.data.status !== "needs_approval") throw new Error("setup failed");
       const r = claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       expect(r.ok).toBe(false);
@@ -205,7 +205,7 @@ describe("claim_task (FR-4)", () => {
     // strict. Exactly one must succeed.
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup failed");
       const taskId = c.data.task_id;
       const readyA = join(env.dir, "ready-A");
@@ -279,10 +279,10 @@ describe("claim_task (FR-4)", () => {
 });
 
 describe("complete_task (FR-5)", () => {
-  test("completes a claimed task", () => {
+  test("completes a claimed task", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup failed");
       claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       const r = completeTask(env.db, { task_id: c.data.task_id, result: "done", status: "completed" });
@@ -300,10 +300,10 @@ describe("complete_task (FR-5)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("rejects empty result (FR-5 requires non-empty)", () => {
+  test("rejects empty result (FR-5 requires non-empty)", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup");
       claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       const r = completeTask(env.db, { task_id: c.data.task_id, result: "", status: "completed" });
@@ -312,10 +312,10 @@ describe("complete_task (FR-5)", () => {
     } finally { env.cleanup(); }
   });
 
-  test("a second complete_task on an already-completed task fails (state guard)", () => {
+  test("a second complete_task on an already-completed task fails (state guard)", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup");
       claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       const r1 = completeTask(env.db, { task_id: c.data.task_id, result: "first", status: "completed" });
@@ -416,10 +416,10 @@ describe("check_task (FR-7) on terminal tasks", () => {
     } finally { env.cleanup(); }
   });
 
-  test("returns current status for a completed task", () => {
+  test("returns current status for a completed task", async () => {
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup");
       claimTask(env.db, { task_id: c.data.task_id, agent_id: "codex" });
       completeTask(env.db, { task_id: c.data.task_id, result: "ok", status: "completed" });
@@ -428,7 +428,7 @@ describe("check_task (FR-7) on terminal tasks", () => {
     } finally { env.cleanup(); }
   });
 
-  test("P2: check_task reconciles a Codex-style JSONL with thread.completed as success", () => {
+  test("P2: check_task reconciles a Codex-style JSONL with thread.completed as success", async () => {
     // After a server restart, the in-memory handle is gone and
     // check_task must infer the final state from output_file. A
     // successful Codex run emits JSONL events ending in
@@ -436,7 +436,7 @@ describe("check_task (FR-7) on terminal tasks", () => {
     // that as a 0 exit is the P2 fix.
     const env = makeEnv();
     try {
-      const c = createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
+      const c = await createTask(env.db, env.cfg, { description: "x", created_by: "claude", cwd: HOME_CWD });
       if (!c.ok) throw new Error("setup");
       // Simulate a task that finished while the server was down:
       // mark it as `running` with a real output_file, no pid.

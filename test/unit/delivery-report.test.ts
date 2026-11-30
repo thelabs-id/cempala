@@ -39,7 +39,7 @@ describe("delivery is reported from what this call did", () => {
         BEGIN
           UPDATE tasks SET status = 'completed', result = 'done by hand', completed_at = 1 WHERE id = NEW.id;
         END;`);
-      const r = createTask(env.db, cfg, { description: "work", created_by: "claude", assigned_to: "codex", cwd });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "claude", assigned_to: "codex", cwd });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(r.data).toMatchObject({ status: "completed", delivery: "queued", reason: "settled_elsewhere", detail: "done by hand" });
       expect("network_enforcement" in r.data).toBe(false);
@@ -53,7 +53,7 @@ describe("delivery is reported from what this call did", () => {
   test("a task this call did launch is still reported dispatched, with its enforcement", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
     try {
-      const r = createTask(env.db, cfg, { description: "work", created_by: "claude", assigned_to: "codex", cwd });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "claude", assigned_to: "codex", cwd });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(r.data).toMatchObject({ delivery: "dispatched", network_enforcement: "sandboxed" });
       // Let the delivered run settle before the temp dirs go away.

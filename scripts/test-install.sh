@@ -245,7 +245,7 @@ CURL
     cat > "$work/stub/$cli" <<CLI
 #!/bin/sh
 name=$cli
-# `--help` is how the installer asks OpenCode whether it has --global (2.x)
+# \`--help\` is how the installer asks OpenCode whether it has --global (2.x)
 # — answered from a knob, and kept out of the argv log the cases assert on.
 case " \$* " in
   *" --help "*)
@@ -363,6 +363,10 @@ run_all_cases() {
   assert_eq "opencode argv (same shape as codex)" \
     "$(cat "$work/log/opencode")" \
     "[mcp][add][cempala][--][${home_dir:-$work/home}/.cempala/bin/cempala]"
+  case "$out" in
+    *--prune-opencode-legacy*) echo "    FAIL  1.x: the 1.x-layout entry must not be pruned (it is the live one)"; failures=$((failures + 1)) ;;
+    *) echo "    ok    1.x: nothing is pruned" ;;
+  esac
   teardown
 
   # 1-ii. OpenCode 2.x: `mcp add` defaults to a PROJECT config in the current
@@ -376,6 +380,7 @@ run_all_cases() {
   assert_eq "opencode argv carries --global" \
     "$(cat "$work/log/opencode")" \
     "[mcp][add][cempala][--global][--][${home_dir:-$work/home}/.cempala/bin/cempala]"
+  assert_contains "the stale 1.x-layout entry is pruned after a 2.x registration" "$out" "--prune-opencode-legacy"
   teardown
 
   # 1a. OpenCode used to be the one agent the installer deliberately left

@@ -620,13 +620,27 @@ register codex  "${bin_dir}/cempala"
 # on a machine with only 2.x, left no global registration at all. 1.x has
 # no --global (it always wrote the global config), so the flag is passed
 # only when this OpenCode's own help offers it.
+#
+# The help text is captured whole rather than piped into `grep -q`: under
+# `set -o pipefail`, grep exiting at its first match can SIGPIPE opencode, and
+# a --help that exits non-zero would fail the pipeline too — either way the
+# flag would be dropped and 2.x would write a project config after all.
 opencode_flags=()
-if command -v opencode >/dev/null 2>&1 && opencode mcp add --help 2>&1 | grep -q -- '--global'; then
-  opencode_flags=(--global)
+if command -v opencode >/dev/null 2>&1; then
+  opencode_help="$(opencode mcp add --help 2>&1 || true)"
+  case "$opencode_help" in
+    *--global*) opencode_flags=(--global) ;;
+  esac
 fi
 # The ${arr[@]+...} form: bash 3.2 (macOS /bin/bash) treats an empty array
 # expansion as unbound under set -u.
 register opencode "${bin_dir}/cempala" ${opencode_flags[@]+"${opencode_flags[@]}"}
+# An older install (or OpenCode 1.x) wrote the entry directly under `mcp`;
+# 2.x's --global writes `mcp.servers`. After upgrading on 2.x both exist, so
+# the stale 1.x one is dropped. Never fatal: 2.x reads either layout.
+if [ "${#opencode_flags[@]}" -gt 0 ]; then
+  "${bin_dir}/cempala" --prune-opencode-legacy || true
+fi
 
 # Antigravity has no `mcp add` subcommand — `agy --help` lists agent,
 # changelog, help, install, models, plugin and update, and the docs say to

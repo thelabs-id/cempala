@@ -21,10 +21,9 @@
 //   4. PWD — the agent works in the task's directory (OpenCode 2.x trusted
 //      an inherited PWD over its real cwd).
 //
-// Every agent runs with its OWN configuration, OpenCode included: whatever
-// model is configured in OpenCode is the one it uses, as Claude and Codex
-// use theirs. CEMPALA_OPENCODE_MODEL is an optional override, for
-// checking one model in particular.
+// Every agent, OpenCode included, runs with the model configured in the CLI
+// itself — cempala never passes one — so a run here is a run as cempala does
+// it. OpenCode needs a working provider and model configured in OpenCode.
 
 import { describe, test, expect, afterAll } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -38,7 +37,6 @@ import { readOnlyProblem, type AgentId } from "../../src/tools/agent-args.ts";
 import { resolveExecutable } from "../../src/platform/spawn.ts";
 
 const ENABLED = process.env.CEMPALA_INTEGRATION === "1";
-const OPENCODE_MODEL = process.env.CEMPALA_OPENCODE_MODEL;
 const TIMEOUT = 600_000;
 
 const state = mkdtempSync(join(tmpdir(), "cempala-compat-"));
@@ -52,10 +50,7 @@ const db = openDatabase(join(state, "c.db"));
 const cfg: AppConfig = {
   ...DEFAULT_CONFIG,
   server: { db_path: join(state, "c.db"), output_dir: join(state, "out") },
-  agents: {
-    ...DEFAULT_CONFIG.agents,
-    opencode: { ...DEFAULT_CONFIG.agents.opencode, ...(OPENCODE_MODEL ? { model: OPENCODE_MODEL } : {}) },
-  },
+  agents: DEFAULT_CONFIG.agents,
   source: "<compat>",
 };
 

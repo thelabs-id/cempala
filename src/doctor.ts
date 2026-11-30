@@ -280,6 +280,7 @@ export async function runDoctor(opts: { probe: boolean; self: string; version: s
   try {
     cfg = loadConfig();
     checks.push({ level: "ok", area: "config", message: existsSync(DEFAULT_CONFIG_PATH) ? `loaded ${DEFAULT_CONFIG_PATH}` : `no ${DEFAULT_CONFIG_PATH}; using built-in defaults` });
+    for (const n of cfg.notices ?? []) checks.push({ level: "warn", area: "config", message: n, fix: `edit ${DEFAULT_CONFIG_PATH}` });
   } catch (e) {
     checks.push({ level: "fail", area: "config", message: e instanceof Error ? e.message : String(e), fix: `fix or remove ${DEFAULT_CONFIG_PATH}` });
     return checks; // Nothing below can be judged without a config.

@@ -5,6 +5,8 @@
 
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
+import { deliveryDepth } from "./delivery-depth.ts";
+import { TASK_ID_ENV } from "../platform/spawn.ts";
 import { removeWorktree, claimWorktreeRemoval, releaseWorktreeClaim, finishWorktreeRemoval, worktreeActiveTask, worktreeLiveProcess } from "./worktree.ts";
 
 export interface RemoveWorktreeInput {
@@ -38,6 +40,24 @@ export async function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Pr
   if (!row) return { ok: false, error: `task ${input.task_id} not found`, code: "not_found" };
   if (!row.worktree_path || !row.worktree_branch) {
     return { ok: false, error: `task ${input.task_id} did not run in a worktree`, code: "no_worktree" };
+  }
+  // The destructive options are the human's (or the top-level agent's), not
+  // a delegated agent's. A server running under an agent cempala started is
+  // that agent — possibly one steered by text it read — and force discards
+  // uncommitted work and unmerged branches. So below the top level, force
+  // and delete_branch apply only to the worktree the agent itself works in;
+  // a plain removal, which refuses anything that would lose work, is still
+  // open to it.
+  if (deliveryDepth() > 0 && (input.force === true || input.delete_branch === true)) {
+    const self = process.env[TASK_ID_ENV];
+    const own = self ? db.get<{ x: number }>(`SELECT 1 AS x FROM tasks WHERE id = ? AND worktree_path = ?`, [self, row.worktree_path]) : null;
+    if (!own) {
+      return {
+        ok: false,
+        error: "force and delete_branch are refused for an agent cempala started, except on its own worktree; ask the person who started it, or remove it without them",
+        code: "nested_destructive",
+      };
+    }
   }
   // Removing a worktree an agent is still working in would pull the floor
   // out from under it — and a continuation works in its parent's worktree,
@@ -77,7 +97,7 @@ export async function removeTaskWorktree(db: DB, input: RemoveWorktreeInput): Pr
       };
     }
   }
-  const r = removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
+  const r = await removeWorktree(row.worktree_path, row.worktree_branch, row.worktree_repo, {
     deleteBranch: input.delete_branch === true,
     force: input.force === true,
     // Without a claim the directory is never touched.

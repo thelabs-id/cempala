@@ -61,8 +61,8 @@ function setup(base: AppConfig) {
 }
 
 /** A worktree recorded as a finished task's, the way dispatch records it. */
-function recorded(env: { db: import("../../src/db/client.ts").DB }, cfg: AppConfig, repo: string, id: string, completedAt = 0) {
-  const m = createWorktree(repo, id, worktreesDir(cfg));
+async function recorded(env: { db: import("../../src/db/client.ts").DB }, cfg: AppConfig, repo: string, id: string, completedAt = 0) {
+  const m = await createWorktree(repo, id, worktreesDir(cfg));
   if (!m.ok) throw new Error(m.error);
   const wt = m.worktree;
   env.db.run(
@@ -98,7 +98,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
     try {
       const day = 24 * 60 * 60 * 1000;
       const now = 100 * day;
-      const wt = recorded(env, cfg, repo, "detach00-task", now - 30 * day);
+      const wt = await recorded(env, cfg, repo, "detach00-task", now - 30 * day);
       git(wt.path, "checkout", "-q", "--detach");
       git(wt.path, "config", "user.email", "test@example.invalid");
       git(wt.path, "config", "user.name", "test");
@@ -135,11 +135,11 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
       env.db.run(
         `INSERT INTO tasks(id, description, created_by, cwd, status, via, created_at, request_key, request_fingerprint)
          VALUES ('old-task', 'work', 'me', ?, 'pending', 'mailbox', 0, 'k1', ?)`, [canonicalize(repo), old]);
-      const r = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1" });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1" });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(r.data.status).toBe("duplicate");
       // With isolation it is different work.
-      const iso = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1", isolation: "worktree" });
+      const iso = await createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k1", isolation: "worktree" });
       expect(!iso.ok && iso.code).toBe("request_key_conflict");
     } finally { cleanup(); }
   }));
@@ -147,7 +147,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
   test("#4 a continuation that loses the race to a removal claim never runs", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "race0000-task");
+      const wt = await recorded(env, cfg, repo, "race0000-task");
       // Another server claimed the worktree after this one checked it.
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe("claimed");
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.runCwd, wait_seconds: 20 },
@@ -163,7 +163,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
   test("#4 a claim backs off while any task in the worktree is active", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "busy0000-task");
+      const wt = await recorded(env, cfg, repo, "busy0000-task");
       env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, worktree_path) VALUES ('child', 'w', ?, 'pending', 'dispatch', 0, ?)`, [wt.runCwd, wt.path]);
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe("busy");
       expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE worktree_removing_at IS NOT NULL OR worktree_removed_at IS NOT NULL`)?.n).toBe(0);
@@ -175,7 +175,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes", () => {
     try {
       const day = 24 * 60 * 60 * 1000;
       const now = 200 * day;
-      const wt = recorded(env, cfg, repo, "retry000-task", now - 30 * day);
+      const wt = await recorded(env, cfg, repo, "retry000-task", now - 30 * day);
       writeFileSync(join(wt.path, "wip.txt"), "x");
       const opts = { worktreesDir: worktreesDir(cfg), retentionDays: 14 };
       expect(await pruneWorktrees(env.db, opts, now)).toBe(0);
@@ -191,7 +191,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
   test.skipIf(!CAN_SYMLINK)("a continuation whose directory became a symlink out of the worktree is refused", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "escape00-task");
+      const wt = await recorded(env, cfg, repo, "escape00-task");
       const inside = join(wt.path, "src");
       rmSync(inside, { recursive: true, force: true });
       symlinkSync(join(repo, "src"), inside, "dir");
@@ -222,7 +222,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
   test("remove_worktree never touches a worktree another removal has claimed", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "claimed0-task");
+      const wt = await recorded(env, cfg, repo, "claimed0-task");
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now())).toBe("claimed");
       const r = await removeTaskWorktree(env.db, { task_id: "claimed0-task", force: true });
       expect(!r.ok && r.code).toBe("removal_in_progress");
@@ -233,7 +233,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
   test("a claim from a server that died mid-removal goes stale: continuations work again, and a new removal takes over", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "stale000-task");
+      const wt = await recorded(env, cfg, repo, "stale000-task");
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now() - REMOVAL_CLAIM_STALE_MS - 1000)).toBe("claimed");
       // Not marked removed — and the dead claim does not block.
       const c = await continueTask(env.db, cfg, { task_id: "stale000-task", prompt: "more", wait_seconds: 20 });
@@ -249,7 +249,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 2", () => {
   test("retention re-checks idleness inside the claim", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "idle0000-task", 1000);
+      const wt = await recorded(env, cfg, repo, "idle0000-task", 1000);
       // A continuation finished after the candidate was picked.
       env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, worktree_path) VALUES ('late', 'w', ?, 'completed', 'dispatch', 0, 5000, ?)`, [wt.runCwd, wt.path]);
       expect(claimWorktreeRemoval(env.db, wt.path, Date.now(), { idleBefore: 2000 })).toBe("busy");
@@ -262,7 +262,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
   test("a claim that lands between the check and the insert still stops the continuation", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "race1000-task");
+      const wt = await recorded(env, cfg, repo, "race1000-task");
       // Simulates another server claiming the worktree at exactly the worst
       // moment: right as this continuation's row is inserted.
       env.db.run(`CREATE TEMP TRIGGER claim_mid_insert AFTER INSERT ON tasks WHEN NEW.parent_task_id = 'race1000-task'
@@ -287,7 +287,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
       // Refused by the prompt policy AFTER the worktree was made and discarded.
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "now rm -rf build", cwd: repo, isolation: "worktree" });
       expect(!r.ok && r.code).toBe("denylist_prompt");
-      const q = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
+      const q = await createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
       if (!q.ok) throw new Error(JSON.stringify(q));
       expect(existsSync(marker)).toBe(false);
       // Control: the hook is real, and git runs it when not told otherwise.
@@ -299,7 +299,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
   test.skipIf(!CAN_SYMLINK)("a worktree ROOT replaced by a link to the caller's checkout is refused", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "rootln00-task");
+      const wt = await recorded(env, cfg, repo, "rootln00-task");
       git(repo, "worktree", "remove", "--force", wt.path);
       symlinkSync(repo, wt.path, "dir");
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
@@ -312,7 +312,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
   test("a keyed retry of a continuation still gets its answer after the worktree is removed", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "keyed000-task");
+      const wt = await recorded(env, cfg, repo, "keyed000-task");
       const first = await continueTask(env.db, cfg, { task_id: "keyed000-task", prompt: "more", request_key: "c1", created_by: "claude", wait_seconds: 20 });
       if (!first.ok || first.data.status !== "completed") throw new Error(JSON.stringify(first));
       const gone = await removeTaskWorktree(env.db, { task_id: "keyed000-task", force: true });
@@ -328,7 +328,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
   test("removal is recorded only when the directory is really gone", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "finish00-task");
+      const wt = await recorded(env, cfg, repo, "finish00-task");
       expect(finishWorktreeRemoval(env.db, wt.path, Date.now())).toBe(false);
       expect(env.db.get<{ r: number | null }>(`SELECT worktree_removed_at AS r FROM tasks WHERE id = 'finish00-task'`)?.r).toBeNull();
     } finally { cleanup(); }
@@ -337,8 +337,8 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 3", () => {
   test("a worktree deleted by hand is unregistered alone; other worktrees' registrations stay", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const a = recorded(env, cfg, repo, "handdel1-task");
-      const b = recorded(env, cfg, repo, "handdel2-task");
+      const a = await recorded(env, cfg, repo, "handdel1-task");
+      const b = await recorded(env, cfg, repo, "handdel2-task");
       rmSync(a.path, { recursive: true, force: true });
       rmSync(b.path, { recursive: true, force: true });
       const r = await removeTaskWorktree(env.db, { task_id: "handdel1-task", delete_branch: true });
@@ -355,7 +355,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 4", () => {
   test("a directory recreated by hand where the worktree was is not the worktree", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "recreat0-task");
+      const wt = await recorded(env, cfg, repo, "recreat0-task");
       git(repo, "worktree", "remove", "--force", wt.path);
       mkdirSync(wt.path);
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.path, wait_seconds: 20 },
@@ -386,7 +386,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
   test("a different worktree later made at the same path is neither continued in nor removed", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "replace0-task");
+      const wt = await recorded(env, cfg, repo, "replace0-task");
       const movedTo = join(repo, "..", "moved-away");
       git(repo, "worktree", "move", wt.path, movedTo);
       git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
@@ -402,7 +402,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
   test("a worktree deleted by hand whose registration holds the only reference to detached commits is not unregistered", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "handdet0-task");
+      const wt = await recorded(env, cfg, repo, "handdet0-task");
       git(wt.path, "checkout", "-q", "--detach");
       writeFileSync(join(wt.path, "only-here.txt"), "precious");
       git(wt.path, "add", "-A");
@@ -421,7 +421,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 5", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
       mkdirSync(join(repo, "scratch"));
-      const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "scratch"), deliver: false, isolation: "worktree" });
+      const r = await createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "scratch"), deliver: false, isolation: "worktree" });
       expect(!r.ok && r.code).toBe("worktree_failed");
       if (!r.ok) expect(r.error).toContain("last commit");
       expect(git(repo, "worktree", "list").split(/\r?\n/).length).toBe(1);
@@ -452,7 +452,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
   test("a worktree removed and re-added at the same path (same admin dir name) is not the original", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "readd000-task");
+      const wt = await recorded(env, cfg, repo, "readd000-task");
       git(repo, "worktree", "remove", "--force", wt.path);
       git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
       // Git reused the admin directory name; only the owner marker tells them apart.
@@ -469,7 +469,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
   test("a moved worktree whose replacement then vanished: the replacement's registration is not touched", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "movedel0-task");
+      const wt = await recorded(env, cfg, repo, "movedel0-task");
       const movedTo = join(repo, "..", "moved-away");
       git(repo, "worktree", "move", wt.path, movedTo);
       git(repo, "worktree", "add", "-q", "-b", "impostor", wt.path);
@@ -484,7 +484,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 6", () => {
   test("a settled task whose process still runs keeps its worktree, even with force", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "liveproc-task", Date.now());
+      const wt = await recorded(env, cfg, repo, "liveproc-task", Date.now());
       env.db.run(`UPDATE tasks SET pid = ? WHERE id = 'liveproc-task'`, [process.pid]);
       const rm = await removeTaskWorktree(env.db, { task_id: "liveproc-task", force: true });
       expect(!rm.ok && rm.code).toBe("process_running");
@@ -507,7 +507,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 7", () => {
       git(repo, "commit", "-q", "-m", "ignore .env");
       const day = 24 * 60 * 60 * 1000;
       const now = 300 * day;
-      const wt = recorded(env, cfg, repo, "ignored0-task", now - 30 * day);
+      const wt = await recorded(env, cfg, repo, "ignored0-task", now - 30 * day);
       writeFileSync(join(wt.path, ".env"), "SECRET=only-copy");
       expect(git(wt.path, "status", "--porcelain")).toBe(""); // looks clean without --ignored
       const r = await removeTaskWorktree(env.db, { task_id: "ignored0-task" });
@@ -526,7 +526,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 7", () => {
     try {
       const day = 24 * 60 * 60 * 1000;
       const now = 400 * day;
-      const wt = recorded(env, cfg, repo, "liveret0-task", now - 30 * day);
+      const wt = await recorded(env, cfg, repo, "liveret0-task", now - 30 * day);
       const me = await processStartTime(process.pid);
       if (!me) throw new Error("could not read this process's start time");
       const opts = { worktreesDir: worktreesDir(cfg), retentionDays: 14 };
@@ -545,7 +545,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 7", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
       git(repo, "config", "worktree.useRelativePaths", "true");
-      const wt = recorded(env, cfg, repo, "relpath0-task");
+      const wt = await recorded(env, cfg, repo, "relpath0-task");
       expect(readFileSync(join(wt.path, ".git"), "utf-8")).not.toMatch(/gitdir:\s*([A-Za-z]:|\/)/); // really relative
       const r = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "more", cwd: wt.runCwd, wait_seconds: 20 },
         { resumeSessionId: "sess-1", parentTaskId: "relpath0-task", worktree: wt });
@@ -567,7 +567,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 8", () => {
       git(repo, "add", "-A");
       git(repo, "commit", "-q", "-m", "ignore .env");
       git(repo, "config", "status.showUntrackedFiles", "no");
-      const wt = recorded(env, cfg, repo, "hidden00-task");
+      const wt = await recorded(env, cfg, repo, "hidden00-task");
       writeFileSync(join(wt.path, ".env"), "SECRET=only-copy");
       expect(git(wt.path, "status", "--porcelain", "--ignored")).toBe(""); // what the setting does
       const r = await removeTaskWorktree(env.db, { task_id: "hidden00-task" });
@@ -581,7 +581,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 8", () => {
     const out = join(repo, "..", "run.log");
     try {
       const day = 24 * 60 * 60 * 1000;
-      const wt = recorded(env, cfg, repo, "orphan00-task", Date.now() - 30 * day);
+      const wt = await recorded(env, cfg, repo, "orphan00-task", Date.now() - 30 * day);
       writeFileSync(out, "still working\n"); // written just now
       // A pid that is certainly dead, recorded as a launcher (pid_is_agent = 0).
       env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'orphan00-task'`, [out]);
@@ -602,7 +602,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 9", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     let leader = 0;
     try {
-      const wt = recorded(env, cfg, repo, "pgroup00-task", Date.now());
+      const wt = await recorded(env, cfg, repo, "pgroup00-task", Date.now());
       // A group leader that starts a background job and exits at once.
       const p = Bun.spawn({ cmd: ["sh", "-c", "sleep 30 & exit 0"], detached: true, stdout: "ignore", stderr: "ignore" });
       leader = p.pid;
@@ -634,24 +634,24 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 9", () => {
   test("a queued isolated task whose worktree is gone or replaced cannot be claimed", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const mk = () => {
-        const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
+      const mk = async () => {
+        const r = await createTask(env.db, cfg, { description: "x", created_by: "me", cwd: repo, deliver: false, isolation: "worktree" });
         if (!r.ok || r.data.status !== "pending" || !r.data.worktree) throw new Error(JSON.stringify(r));
         return r.data;
       };
-      const gone = mk();
+      const gone = await mk();
       git(repo, "worktree", "remove", "--force", gone.worktree!.path);
       const c1 = claimTask(env.db, { task_id: gone.task_id, agent_id: "someone" });
       expect(!c1.ok && c1.code).toBe("worktree_removed");
 
-      const replaced = mk();
+      const replaced = await mk();
       git(repo, "worktree", "remove", "--force", replaced.worktree!.path);
       git(repo, "worktree", "add", "-q", "-b", "impostor", replaced.worktree!.path);
       const c2 = claimTask(env.db, { task_id: replaced.task_id, agent_id: "someone" });
       expect(!c2.ok && c2.code).toBe("worktree_escape");
       expect(env.db.get<{ n: number }>(`SELECT count(*) AS n FROM tasks WHERE status = 'claimed'`)?.n).toBe(0);
 
-      const fine = mk();
+      const fine = await mk();
       const c3 = claimTask(env.db, { task_id: fine.task_id, agent_id: "someone" });
       if (!c3.ok) throw new Error(JSON.stringify(c3));
     } finally { cleanup(); }
@@ -664,7 +664,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 10", () => {
     let leader = 0;
     try {
       const day = 24 * 60 * 60 * 1000;
-      const wt = recorded(env, cfg, repo, "pgroldx0-task", Date.now() - 30 * day);
+      const wt = await recorded(env, cfg, repo, "pgroldx0-task", Date.now() - 30 * day);
       const p = Bun.spawn({ cmd: ["sh", "-c", "sleep 30 & exit 0"], detached: true, stdout: "ignore", stderr: "ignore" });
       leader = p.pid;
       await p.exited;
@@ -710,7 +710,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 10", () => {
   test("a queued isolated task whose run directory was deleted cannot be claimed", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const r = createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "src"), deliver: false, isolation: "worktree" });
+      const r = await createTask(env.db, cfg, { description: "x", created_by: "me", cwd: join(repo, "src"), deliver: false, isolation: "worktree" });
       if (!r.ok || r.data.status !== "pending" || !r.data.worktree) throw new Error(JSON.stringify(r));
       rmSync(join(r.data.worktree.path, "src"), { recursive: true, force: true });
       const c = claimTask(env.db, { task_id: r.data.task_id, agent_id: "someone" });
@@ -724,7 +724,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 11", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     const out = join(repo, "..", "orphan.log");
     try {
-      const wt = recorded(env, cfg, repo, "reused00-task", Date.now());
+      const wt = await recorded(env, cfg, repo, "reused00-task", Date.now());
       writeFileSync(out, "agent still writing\n");
       // The recorded launcher pid is now this test runner: alive, but not the launcher.
       env.db.run(`UPDATE tasks SET pid = ?, pid_is_agent = 0, pid_start_token = 'not-this-process', output_file = ? WHERE id = 'reused00-task'`, [process.pid, out]);
@@ -757,7 +757,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 12", () => {
     try {
       for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
         const id = flag === "--assume-unchanged" ? "assume00-task" : "skipwt00-task";
-        const wt = recorded(env, cfg, repo, id);
+        const wt = await recorded(env, cfg, repo, id);
         git(wt.path, "update-index", flag, "src/app.txt");
         writeFileSync(join(wt.path, "src", "app.txt"), "an edit git status will not show\n");
         expect(git(wt.path, "status", "--porcelain")).toBe("");
@@ -773,7 +773,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
   test("a commit made on a detached HEAD and left behind by switching back is not lost", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "reflog00-task");
+      const wt = await recorded(env, cfg, repo, "reflog00-task");
       git(wt.path, "checkout", "-q", "--detach");
       writeFileSync(join(wt.path, "detached.txt"), "x");
       git(wt.path, "add", "-A");
@@ -791,7 +791,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
     const out = join(repo, "..", "unfinished.log");
     try {
       const day = 24 * 60 * 60 * 1000;
-      const wt = recorded(env, cfg, repo, "unconf00-task", Date.now() - 30 * day);
+      const wt = await recorded(env, cfg, repo, "unconf00-task", Date.now() - 30 * day);
       writeFileSync(out, "working on it...\n");
       utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000)); // quiet for two hours
       env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'unconf00-task'`, [out]);
@@ -809,7 +809,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     const out = join(repo, "..", "finished.log");
     try {
-      const wt = recorded(env, cfg, repo, "finish10-task", Date.now() - 1000);
+      const wt = await recorded(env, cfg, repo, "finish10-task", Date.now() - 1000);
       writeFileSync(out, JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }) + "\n");
       utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
       env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'finish10-task'`, [out]);
@@ -829,7 +829,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
       env.db.run(
         `INSERT INTO tasks(id, description, created_by, cwd, status, via, created_at, request_key, request_fingerprint)
          VALUES ('dev-task', 'work', 'me', ?, 'pending', 'mailbox', 0, 'k2', ?)`, [canonicalize(repo), devShape]);
-      const r = createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k2" });
+      const r = await createTask(env.db, cfg, { description: "work", created_by: "me", cwd: repo, deliver: false, request_key: "k2" });
       if (!r.ok) throw new Error(JSON.stringify(r));
       expect(r.data.status).toBe("duplicate");
     } finally { cleanup(); }
@@ -841,7 +841,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 14", () => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     const out = join(repo, "..", "quiet.log");
     try {
-      const wt = recorded(env, cfg, repo, "mixed000-task", Date.now() - 1000);
+      const wt = await recorded(env, cfg, repo, "mixed000-task", Date.now() - 1000);
       writeFileSync(out, "no verdict\n");
       utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
       // First row: a gone launcher, exit unconfirmed. Second: a continuation still running (this process).
@@ -857,7 +857,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 14", () => {
   test("a worktree deleted by hand keeps reflog-only detached commits from being unregistered", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "rlmiss00-task");
+      const wt = await recorded(env, cfg, repo, "rlmiss00-task");
       git(wt.path, "checkout", "-q", "--detach");
       writeFileSync(join(wt.path, "detached.txt"), "x");
       git(wt.path, "add", "-A");
@@ -875,7 +875,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 15", () => {
   test("a commit that survives only as a reflog entry's OLD value is still protected", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "oldside0-task");
+      const wt = await recorded(env, cfg, repo, "oldside0-task");
       git(wt.path, "checkout", "-q", "--detach");
       writeFileSync(join(wt.path, "detached.txt"), "x");
       git(wt.path, "add", "-A");
@@ -897,7 +897,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 15", () => {
   test("a hand-deleted worktree of a task older than the identity record needs force to unregister", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "legacy00-task");
+      const wt = await recorded(env, cfg, repo, "legacy00-task");
       env.db.run(`UPDATE tasks SET worktree_gitdir = NULL WHERE id = 'legacy00-task'`);
       rmSync(wt.path, { recursive: true, force: true });
       const r = await removeTaskWorktree(env.db, { task_id: "legacy00-task" });
@@ -914,7 +914,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 16", () => {
   test("an unborn HEAD (switch --orphan) does not skip the reflog", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
-      const wt = recorded(env, cfg, repo, "orphan10-task");
+      const wt = await recorded(env, cfg, repo, "orphan10-task");
       git(wt.path, "checkout", "-q", "--detach");
       writeFileSync(join(wt.path, "detached.txt"), "x");
       git(wt.path, "add", "-A");
@@ -934,7 +934,7 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 16", () => {
       writeFileSync(join(rt, "f.txt"), "x");
       git(rt, "add", "-A");
       git(rt, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "i");
-      const wt = recorded(env, cfg, rt, "reftabl0-task");
+      const wt = await recorded(env, cfg, rt, "reftabl0-task");
       expect(git(wt.path, "rev-parse", "--show-ref-format")).toBe("reftable");
       git(wt.path, "checkout", "-q", "--detach");
       git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "left behind");

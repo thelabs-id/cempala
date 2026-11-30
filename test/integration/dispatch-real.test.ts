@@ -37,10 +37,31 @@ function killTree(pid: number): void {
       // Fall through to the POSIX-style kill below.
     }
   }
+  // POSIX: dispatch starts every agent with setsid(), so its pid is also its
+  // process-group id. Signal the group, so the agent's own children go too.
+  try {
+    process.kill(-pid, 9);
+  } catch {
+    // Group already gone (or not a group leader) — fall back to the pid.
+  }
   try {
     process.kill(pid, 9);
   } catch {
     // Already gone.
+  }
+}
+
+/**
+ * Wait until a killed child has actually been reaped. A SIGKILLed child of
+ * THIS process stays a zombie — and `kill(pid, 0)` keeps succeeding on it —
+ * until the event loop gets a turn to wait() on it, so checking liveness
+ * synchronously straight after the kill sees a process that is already dead.
+ */
+async function waitForExit(pid: number, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try { process.kill(pid, 0); } catch { return; }
+    await Bun.sleep(50);
   }
 }
 
@@ -170,15 +191,7 @@ module.exports = { add, sub };
   test.skipIf(!OPENCODE_INTEGRATION_ENABLED)("OpenCode returns structured text through Cempala (allow_network=false)", async () => {
     const env = makeIntEnv();
     try {
-      // OpenCode's own configured model, like every other agent's. An
-      // explicit CEMPALA_OPENCODE_MODEL overrides it, for testing one model.
-      const model = process.env.CEMPALA_OPENCODE_MODEL;
-      if (model) {
-        env.cfg = {
-          ...env.cfg,
-          agents: { ...env.cfg.agents, opencode: { ...env.cfg.agents.opencode, model } },
-        };
-      }
+      // No model is passed: OpenCode runs with the one configured in it.
       const r = await dispatch(env.db, env.cfg, {
         target_agent: "opencode",
         prompt: "Reply with exactly CEMPALA_OPENCODE_OK. Do not edit files or use tools.",
@@ -253,6 +266,7 @@ module.exports = { add, sub };
       // the row does get cleared. FR-17 is what bounds this; the timing
       // behavior in between is covered deterministically by the unit tests.
       killTree(row.pid);
+      await waitForExit(row.pid);
 
       const chk = checkTask(env.db, { task_id: taskId });
       expect(chk.ok).toBe(true);

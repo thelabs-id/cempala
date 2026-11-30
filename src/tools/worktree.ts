@@ -48,21 +48,107 @@ interface Git { code: number; out: string; err: string }
  * SERVER, outside any agent sandbox, before (or without) the prompt policy
  * ever judging the run. A hooks path that does not exist disables them all,
  * and `-c` on the command line overrides one the repository sets itself
- * (measured). Checkout filters such as git-lfs are left alone: a filter's
- * command comes from the user's own git config, not from repository content.
+ * (measured). Checkout filters such as git-lfs are left alone (see below).
  *
  * The path is BENEATH a regular file — this process's own executable — so
  * nothing can ever create it as a directory. (A "nonexistent" directory in
  * a shared temp folder could be created by another local user, whose hooks
  * would then run.)
+ *
+ * Hooks are not the only repository-controlled code git will run. A
+ * `core.fsmonitor` set in the repository's own `.git/config` is a command
+ * git executes on every `git status` — which removal and retention both run
+ * — so it is switched off the same way. (Checkout filters are the remaining
+ * case: a filter's command can also be set in repository-local config, and
+ * `worktree add` runs it. It cannot be disabled by name without knowing the
+ * names, so it is documented rather than pretended away.)
  */
 const NO_HOOKS = join(process.execPath, "no-git-hooks");
+const GIT_SAFETY = [
+  "-c", `core.hooksPath=${NO_HOOKS}`,
+  "-c", "core.fsmonitor=false",
+  // A repository can turn on submodule recursion for checkout, which fetches
+  // (network, and its ssh/credential settings) during `worktree add`.
+  "-c", "submodule.recurse=false",
+];
 
-function git(args: string[]): Git {
+/**
+ * The server's environment with every `GIT_*` variable removed. An inherited
+ * `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or `GIT_INDEX_FILE` (a server
+ * started from inside a git hook has them) silently redirects every command
+ * to ANOTHER repository than the one the trust boundary judged — creating
+ * branches there, and later deleting them — and `GIT_CONFIG_PARAMETERS` /
+ * `GIT_CONFIG_COUNT` can re-enable what GIT_SAFETY turns off. Matched
+ * case-insensitively, because Windows environment names are.
+ */
+export function gitEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined || k.toUpperCase().startsWith("GIT_")) continue;
+    out[k] = v;
+  }
+  out.GIT_TERMINAL_PROMPT = "0";
+  return out;
+}
+
+async function run(cmd: string[], stdin?: string): Promise<Git> {
+  // Asynchronous on purpose: the MCP server is single-threaded, and a
+  // synchronous `git status --ignored` over a worktree full of node_modules
+  // would stall every other tool call — and the progress heartbeats that
+  // keep long dispatches alive — for as long as it ran.
+  const proc = Bun.spawn({
+    cmd, env: gitEnv(), stdout: "pipe", stderr: "pipe", timeout: 60_000,
+    stdin: stdin !== undefined ? new TextEncoder().encode(stdin) : "ignore",
+  });
+  const [out, err, code] = await Promise.all([
+    new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+  ]);
+  return { code: code ?? -1, out: out.trim(), err: err.trim() };
+}
+
+/** Commands git-lfs itself writes into a repository's config: known, not repository-chosen. */
+const KNOWN_FILTER_COMMANDS = new Set(["git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process"]);
+
+/**
+ * `-c` overrides that neutralise every checkout/clean filter the
+ * REPOSITORY's own config defines. A filter's command is a program git
+ * runs, from `worktree add` (smudge) and `git status` (clean) alike, and a
+ * `.git/config` can be written by anything that ever ran in the repository
+ * — an earlier unisolated agent included. Measured: an empty value on the
+ * command line disables the driver, and `required=false` keeps the checkout
+ * from failing over it. Drivers defined only in the user's own (global or
+ * system) config are left alone, and so is a repository-local git-lfs
+ * driver set to git-lfs's own commands, which `git lfs install --local`
+ * writes.
+ */
+async function repoFilterOverrides(dir: string): Promise<string[]> {
+  const exe = resolveExecutable("git");
+  if (!exe) return [];
+  const r = await run([exe, ...GIT_SAFETY, "-C", dir, "config", "--local", "--includes", "--get-regexp", "^filter\\..+\\.(clean|smudge|process|required)$"]);
+  if (r.code !== 0 || !r.out) return [];
+  const drivers = new Map<string, boolean>(); // name -> every command is a known one
+  for (const line of r.out.split(/\r?\n/)) {
+    const m = /^filter\.(.+)\.(clean|smudge|process|required)(?: (.*))?$/.exec(line);
+    if (!m) continue;
+    const [, name, key, value = ""] = m;
+    const known = key === "required" || KNOWN_FILTER_COMMANDS.has(value.trim());
+    drivers.set(name!, (drivers.get(name!) ?? true) && known);
+  }
+  const out: string[] = [];
+  for (const [name, known] of drivers) {
+    if (known) continue;
+    for (const key of ["clean", "smudge", "process"]) out.push("-c", `filter.${name}.${key}=`);
+    out.push("-c", `filter.${name}.required=false`);
+  }
+  return out;
+}
+
+async function git(args: string[], stdin?: string): Promise<Git> {
   const exe = resolveExecutable("git");
   if (!exe) return { code: -1, out: "", err: "git is not on PATH" };
-  const r = Bun.spawnSync({ cmd: [exe, "-c", `core.hooksPath=${NO_HOOKS}`, ...args], stdout: "pipe", stderr: "pipe", timeout: 60_000 });
-  return { code: r.exitCode ?? -1, out: r.stdout.toString().trim(), err: r.stderr.toString().trim() };
+  // Every command here names its repository with -C first.
+  const filters = args[0] === "-C" && args[1] ? await repoFilterOverrides(args[1]) : [];
+  return run([exe, ...GIT_SAFETY, ...filters, ...args], stdin);
 }
 
 /**
@@ -72,8 +158,8 @@ function git(args: string[]): Git {
  * never writes into the real one.
  */
 /** The repository's common git directory (where refs and registrations are written). */
-export function commonGitDir(cwd: string): string | null {
-  const r = git(["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+export async function commonGitDir(cwd: string): Promise<string | null> {
+  const r = await git(["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
   return r.code === 0 ? r.out : null;
 }
 
@@ -117,24 +203,24 @@ function registeredPathOf(gitDir: string): string | null {
 }
 
 /** The root of the git repository `cwd` is in, or why there is none. */
-export function repoRoot(cwd: string): { ok: true; root: string } | { ok: false; error: string } {
-  const top = git(["-C", cwd, "rev-parse", "--show-toplevel"]);
+export async function repoRoot(cwd: string): Promise<{ ok: true; root: string } | { ok: false; error: string }> {
+  const top = await git(["-C", cwd, "rev-parse", "--show-toplevel"]);
   if (top.code !== 0) return { ok: false, error: `${cwd} is not inside a git repository (${top.err || "rev-parse failed"})` };
   return { ok: true, root: top.out };
 }
 
-export function createWorktree(cwd: string, taskId: string, baseDir: string): { ok: true; worktree: Worktree } | { ok: false; error: string } {
-  const found = repoRoot(cwd);
+export async function createWorktree(cwd: string, taskId: string, baseDir: string): Promise<{ ok: true; worktree: Worktree } | { ok: false; error: string }> {
+  const found = await repoRoot(cwd);
   if (!found.ok) return found;
   const root = found.root;
-  const head = git(["-C", root, "rev-parse", "--verify", "HEAD"]);
+  const head = await git(["-C", root, "rev-parse", "--verify", "HEAD"]);
   if (head.code !== 0) return { ok: false, error: "the repository has no commits yet, so there is nothing to start a worktree from" };
 
   const short = taskId.slice(0, 8);
   const branch = `cempala/${short}`;
   const path = join(baseDir, `${basename(root)}-${short}`);
   if (!existsSync(baseDir)) mkdirSync(baseDir, { recursive: true });
-  const add = git(["-C", root, "worktree", "add", "-b", branch, path, head.out]);
+  const add = await git(["-C", root, "worktree", "add", "-b", branch, path, head.out]);
   if (add.code !== 0) return { ok: false, error: `git worktree add failed: ${add.err || add.out}` };
 
   // The caller's position inside the repository, carried over, so a task
@@ -143,15 +229,20 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
   // path can arrive in 8.3 short form (C:\Users\RUNNER~1\…) while git
   // reports the repository root in long form, and the two then look
   // unrelated — the agent landed in the worktree root (caught in CI).
-  const prefix = git(["-C", cwd, "rev-parse", "--show-prefix"]);
+  const prefix = await git(["-C", cwd, "rev-parse", "--show-prefix"]);
   const rel = prefix.code === 0 ? prefix.out.replace(/[\\/]+$/, "") : "";
-  const gitDir = git(["-C", path, "rev-parse", "--absolute-git-dir"]);
+  const gitDir = await git(["-C", path, "rev-parse", "--absolute-git-dir"]);
+  // The admin directory is recorded only once its owner marker is written:
+  // identity checks require the marker wherever a gitDir is recorded, so a
+  // gitDir without one would make the worktree unmanageable forever, even
+  // with force. With none recorded, identity falls back to the path checks.
+  let ownedGitDir: string | null = null;
   if (gitDir.code === 0) {
-    try { writeFileSync(join(gitDir.out, OWNER_MARKER), taskId); } catch { /* identity then falls back to the path checks */ }
+    try { writeFileSync(join(gitDir.out, OWNER_MARKER), taskId); ownedGitDir = gitDir.out; } catch { /* see above */ }
   }
   return {
     ok: true,
-    worktree: { path, branch, base: head.out, repo: root, gitDir: gitDir.code === 0 ? gitDir.out : null, runCwd: rel ? join(path, rel) : path },
+    worktree: { path, branch, base: head.out, repo: root, gitDir: ownedGitDir, runCwd: rel ? join(path, rel) : path },
   };
 }
 
@@ -160,9 +251,9 @@ export function createWorktree(cwd: string, taskId: string, baseDir: string): { 
  * branch included. Only for that case: it forces, so it must never be
  * pointed at a worktree an agent has worked in.
  */
-export function discardWorktree(wt: Worktree): void {
-  git(["-C", wt.repo, "worktree", "remove", "--force", wt.path]);
-  git(["-C", wt.repo, "branch", "-D", wt.branch]);
+export async function discardWorktree(wt: Worktree): Promise<void> {
+  await git(["-C", wt.repo, "worktree", "remove", "--force", wt.path]);
+  await git(["-C", wt.repo, "branch", "-D", wt.branch]);
 }
 
 export type RemoveOutcome =
@@ -174,8 +265,8 @@ export type RemoveOutcome =
  * holds a detached HEAD that no branch or tag contains (read from
  * `git worktree list --porcelain`). Null when unregistering loses nothing.
  */
-function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string | null): string | null {
-  const list = git(["-C", repo, "worktree", "list", "--porcelain"]);
+async function registeredHeadUnreferenced(repo: string, path: string, gitDir: string | null | undefined, keptBranch: string | null): Promise<string | null> {
+  const list = await git(["-C", repo, "worktree", "list", "--porcelain"]);
   if (list.code !== 0) return `could not read the worktree registrations (${list.err})`;
   const want = canonicalize(path);
   for (const block of list.out.split(/\r?\n\r?\n/)) {
@@ -187,7 +278,7 @@ function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string 
     // reflog (reachable from the main repository as worktrees/<name>/HEAD):
     // a commit made detached and then left by switching back survives only
     // there, and unregistering deletes it.
-    if (gitDir) return commitsOnlyHere(repo, join(gitDir, "logs", "HEAD"), head ? [head] : [], `worktrees/${basename(gitDir)}/HEAD`);
+    if (gitDir) return await commitsOnlyHere(repo, join(gitDir, "logs", "HEAD"), head ? [head] : [], `worktrees/${basename(gitDir)}/HEAD`, keptBranch);
     // A row older than the identity column: which admin directory holds this
     // worktree's reflog is not known, so whether it alone keeps commits
     // cannot be checked. That is the caller's call to make.
@@ -202,63 +293,112 @@ function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string 
  * reachable only from the worktree's own HEAD, which removal deletes, so
  * they would become garbage. A clean status is not enough.
  */
-function unreferencedHead(path: string): string | null {
+async function unreferencedHead(path: string, keptBranch: string | null): Promise<string | null> {
   // No current tip (an unborn branch after `git switch --orphan`) does not
   // mean nothing to lose: earlier commits can still be in the reflog.
-  const head = git(["-C", path, "rev-parse", "--verify", "HEAD"]);
+  const head = await git(["-C", path, "rev-parse", "--verify", "HEAD"]);
   // Not only the current HEAD: everything the worktree's HEAD has pointed
   // at. An agent can commit on a detached HEAD and then switch back to its
   // branch — the worktree is clean, and those commits survive only in this
   // worktree's HEAD reflog, which removal deletes with it.
-  const logFile = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]);
+  const logFile = await git(["-C", path, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]);
   if (logFile.code !== 0) return `could not locate the worktree's reflog (${logFile.err}); pass force: true to remove it anyway`;
-  return commitsOnlyHere(path, logFile.out, head.code === 0 ? [head.out] : [], "HEAD");
+  return await commitsOnlyHere(path, logFile.out, head.code === 0 ? [head.out] : [], "HEAD", keptBranch);
+}
+
+/**
+ * Every commit a reflog mentions. The file is read directly, BOTH sides of
+ * every entry: a `git log -g` walk lists only each entry's new value, and
+ * after an expiry a commit can survive only as some entry's old one. On the
+ * reftable backend there is no file, and git's own walk is the way in.
+ * A string is the reason the reflog could not be read.
+ */
+async function reflogCommits(gitCwd: string, logFile: string, walkRef: string): Promise<string[] | string> {
+  const format = await git(["-C", gitCwd, "rev-parse", "--show-ref-format"]);
+  if (format.code === 0 && format.out !== "files") {
+    // Not the files backend (reftable): reflogs live in binary tables, with
+    // no log file to read. Git's own walk lists each entry's new value. (A
+    // git too old for --show-ref-format has only the files backend.)
+    const walk = await git(["-C", gitCwd, "log", "-g", "--format=%H", walkRef]);
+    if (walk.code !== 0 && !/does not have any commits|unknown revision|bad revision|no reflog/i.test(walk.err)) {
+      return `could not read the reflog of ${walkRef} (${walk.err || walk.out}); pass force: true to remove it anyway`;
+    }
+    return walk.code === 0 ? walk.out.split(/\r?\n/).filter(Boolean) : [];
+  }
+  let text = "";
+  if (existsSync(logFile)) {
+    try { text = readFileSync(logFile, "utf-8"); } catch (e) {
+      return `could not read the reflog of ${walkRef} (${(e as Error).message}); pass force: true to remove it anyway`;
+    }
+  }
+  return text.split(/\r?\n/).flatMap((line) => line.split(" ").slice(0, 2))
+    .filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha));
 }
 
 /**
  * Whether any commit the reflog in `logFile` mentions (plus `extra`) is on
- * no branch or tag. The file is read directly, BOTH sides of every entry: a
- * `git log -g` walk lists only each entry's new value, and after an
- * expiry a commit can survive only as some entry's old one. The whole
- * reflog, in batches; objects git has already collected are skipped
- * (--ignore-missing); a check that cannot finish refuses rather than
- * guessing. Null when nothing would be lost.
+ * no branch or tag. The whole reflog; objects git has already collected are
+ * skipped (--ignore-missing); a check that cannot finish refuses rather
+ * than guessing. Null when nothing would be lost.
+ *
+ * `keptBranch` is the task's branch when removal keeps it. Its own reflog
+ * lives in the repository's common git directory and survives the
+ * worktree, so a commit it still reaches — one amended, rebased or reset
+ * away on that branch — is not lost by removing the worktree, any more than
+ * it would be in an ordinary checkout. Without this, one `git commit
+ * --amend` made a worktree unremovable except by force, and retention
+ * skipped it forever. When the branch is being deleted too, its reflog goes
+ * with it, and nothing is excluded.
  */
-function commitsOnlyHere(gitCwd: string, logFile: string, extra: string[], walkRef: string): string | null {
-  let fromLog: string[];
-  const format = git(["-C", gitCwd, "rev-parse", "--show-ref-format"]);
-  if (format.code === 0 && format.out !== "files") {
-    // Not the files backend (reftable): reflogs live in binary tables, with
-    // no logs/HEAD to read. Git's own walk is the way in; it lists each
-    // entry's new value. (A git too old for --show-ref-format has only the
-    // files backend.)
-    const walk = git(["-C", gitCwd, "log", "-g", "--format=%H", walkRef]);
-    if (walk.code !== 0 && !/does not have any commits|unknown revision|bad revision|no reflog/i.test(walk.err)) {
-      return `could not read the worktree's reflog (${walk.err || walk.out}); pass force: true to remove it anyway`;
-    }
-    fromLog = walk.code === 0 ? walk.out.split(/\r?\n/).filter(Boolean) : [];
-  } else {
-    let text = "";
-    if (existsSync(logFile)) {
-      try { text = readFileSync(logFile, "utf-8"); } catch (e) {
-        return `could not read the worktree's reflog (${(e as Error).message}); pass force: true to remove it anyway`;
-      }
-    }
-    fromLog = text.split(/\r?\n/).flatMap((line) => line.split(" ").slice(0, 2))
-      .filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha));
+async function commitsOnlyHere(gitCwd: string, logFile: string, extra: string[], walkRef: string, keptBranch: string | null = null): Promise<string | null> {
+  const fromLog = await reflogCommits(gitCwd, logFile, walkRef);
+  if (typeof fromLog === "string") return fromLog.replace(`reflog of ${walkRef}`, "worktree's reflog");
+  let keep: string[] = [];
+  if (keptBranch) {
+    const ref = `refs/heads/${keptBranch}`;
+    const branchLog = await git(["-C", gitCwd, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if (branchLog.code !== 0) return `could not locate the repository's git directory (${branchLog.err}); pass force: true to remove it anyway`;
+    const r = await reflogCommits(gitCwd, join(branchLog.out, "logs", ...ref.split("/")), ref);
+    if (typeof r === "string") return r;
+    keep = r;
   }
   const tips = [...new Set([...extra, ...fromLog])];
+  // Revisions go on stdin, not argv: a long reflog would overflow the
+  // command line (notably on Windows).
+  const negated = ["--not", "--branches", "--tags", ...keep].join("\n");
   for (let i = 0; i < tips.length; i += 400) {
-    const lost = git(["-C", gitCwd, "rev-list", "--ignore-missing", "--max-count=1", ...tips.slice(i, i + 400), "--not", "--branches", "--tags"]);
+    const lost = await git(["-C", gitCwd, "rev-list", "--ignore-missing", "--max-count=1", "--stdin"], `${tips.slice(i, i + 400).join("\n")}\n${negated}\n`);
     if (lost.code !== 0) return `could not check whether the worktree's commits are on a branch (${lost.err}); pass force: true to remove it anyway`;
     if (lost.out !== "") {
-      return `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag (made on a detached HEAD), so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
+      return `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag${keptBranch ? " and not in its branch's history" : ""}, so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
     }
   }
   return null;
 }
 
 const ACTIVE = "'pending', 'claimed', 'running'";
+
+/**
+ * SQL matching every task that works IN this worktree: those recorded with
+ * it (isolated runs and their continuations) and any other task whose cwd
+ * lies inside it — a plain dispatch asking another agent to review an
+ * isolated task's branch, run from that worktree, records no worktree_path,
+ * and removing the directory under it would pull it out from under a live
+ * process. A prefix compare, not LIKE: LIKE treats `_` and `%` in a path as
+ * wildcards. Both the recorded and the canonical spelling are matched, since
+ * task cwds are stored canonicalized.
+ */
+function inWorktree(path: string): { sql: string; params: string[] } {
+  const spellings = [...new Set([path, canonicalize(path)])];
+  const parts: string[] = ["worktree_path = ?"];
+  const params: string[] = [path];
+  for (const p of spellings) {
+    const prefix = p.endsWith("/") || p.endsWith("\\") ? p : `${p}${process.platform === "win32" ? "\\" : "/"}`;
+    parts.push("cwd = ?", "substr(cwd, 1, ?) = ?");
+    params.push(p, String(prefix.length), prefix);
+  }
+  return { sql: `(${parts.join(" OR ")})`, params };
+}
 
 /**
  * How long a removal claim holds. Removing a worktree takes seconds; a claim
@@ -295,13 +435,14 @@ export type ClaimResult =
 export function claimWorktreeRemoval(db: DB, path: string, at: number, opts: { idleBefore?: number } = {}): ClaimResult {
   return db.txImmediate((): ClaimResult => {
     const has = (sql: string, params: (string | number)[]) => db.get(sql, params) != null; // bun:sqlite: null for no row
-    if (has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND status IN (${ACTIVE}) LIMIT 1`, [path])) return "busy";
+    const inWt = inWorktree(path);
+    if (has(`SELECT 1 AS x FROM tasks WHERE ${inWt.sql} AND status IN (${ACTIVE}) LIMIT 1`, inWt.params)) return "busy";
     if (has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND worktree_removing_at IS NOT NULL AND worktree_removing_at >= ? LIMIT 1`,
       [path, at - REMOVAL_CLAIM_STALE_MS])) return "in_progress";
     // Retention: idle long enough, judged inside the claim — a continuation
     // that started and finished since the candidate was picked counts.
     if (opts.idleBefore !== undefined
-      && has(`SELECT 1 AS x FROM tasks WHERE worktree_path = ? AND coalesce(completed_at, created_at) >= ? LIMIT 1`, [path, opts.idleBefore])) {
+      && has(`SELECT 1 AS x FROM tasks WHERE ${inWt.sql} AND coalesce(completed_at, created_at) >= ? LIMIT 1`, [...inWt.params, opts.idleBefore])) {
       return "busy";
     }
     const r = db.run(`UPDATE tasks SET worktree_removing_at = ? WHERE worktree_path = ? AND worktree_removed_at IS NULL`, [at, path]);
@@ -333,11 +474,11 @@ export function finishWorktreeRemoval(db: DB, path: string, at: number): boolean
  * caller's checkout, every path "inside the worktree" would resolve there
  * too, and a containment check relative to the root would pass.
  */
-export function isOwnWorktree(
+export async function isOwnWorktree(
   path: string, repo: string, worktreesRoot: string,
   canon: (p: string) => string, inside: (p: string, r: string) => boolean,
   gitDir?: string | null,
-): boolean {
+): Promise<boolean> {
   try {
     if (lstatSync(path).isSymbolicLink()) return false;
   } catch { return false; }
@@ -346,9 +487,9 @@ export function isOwnWorktree(
   // recreated at the same path passes every check above. Git is asked: the
   // directory is the top of a working tree, and its repository is the one
   // recorded when the worktree was made.
-  const top = git(["-C", path, "rev-parse", "--show-toplevel"]);
-  const common = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const repoCommon = git(["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const top = await git(["-C", path, "rev-parse", "--show-toplevel"]);
+  const common = await git(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const repoCommon = await git(["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (top.code !== 0 || common.code !== 0 || repoCommon.code !== 0) return false;
   // And it is the SAME worktree, not another of the same repository made at
   // this path after the first was moved away: its admin directory is the
@@ -407,7 +548,7 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
   const rows = db.all<{ id: string; pid: number; token: string | null; at: number; agent: number | null; out: string | null; agentPid: number | null; agentToken: string | null }>(
     `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at,
             pid_is_agent AS agent, output_file AS out, agent_pid AS agentPid, agent_pid_token AS agentToken
-       FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
+       FROM tasks WHERE ${inWorktree(path).sql} AND pid IS NOT NULL`, inWorktree(path).params);
   // Every row is looked at: an unconfirmed one must not hide a later row
   // whose process is certainly running (a continuation, say) — force may
   // override the first, never the second.
@@ -462,7 +603,7 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
  * finished. Neither: unconfirmed.
  */
 async function launcherGone(
-  r: { id: string; pid: number; out: string | null; agentPid: number | null; agentToken: string | null }, now: number,
+  r: { id: string; pid: number; at: number; out: string | null; agentPid: number | null; agentToken: string | null }, now: number,
 ): Promise<{ id: string; pid: number; certain: boolean } | undefined> {
   // The agent itself was identified at launch (agentBehindLauncher): ask
   // it directly. Running — the same process, by its start time — is
@@ -473,9 +614,31 @@ async function launcherGone(
     if (started === null || started.token === r.agentToken) return { id: r.id, pid: r.agentPid, certain: true };
     return undefined;
   }
+  // Not identified (a row from before that, or identification failed):
+  // judged from its output, below.
   if (r.out && recentlyWritten([r.out, `${r.out}.err`], now)) return { id: r.id, pid: r.pid, certain: true };
   const seen = assessTask({ pid: null, pidIsAgent: false, outputFile: r.out, now });
-  return seen.state === "finished" ? undefined : { id: r.id, pid: r.pid, certain: false };
+  if (seen.state === "finished") return undefined;
+  // An agent outliving its launcher keeps writing its output. One that has
+  // written nothing for a day — or whose output has since been pruned — is
+  // not working in the worktree; holding it "unconfirmed" forever kept
+  // retention from ever removing a worktree after a crashed or cancelled
+  // Windows run, and left force (which also discards changes) as the only
+  // way out.
+  const lastWrite = r.out ? latestWrite([r.out, `${r.out}.err`]) : null;
+  if (Math.max(lastWrite ?? 0, r.at) < now - LAUNCHER_SILENCE_MS) return undefined;
+  return { id: r.id, pid: r.pid, certain: false };
+}
+
+/** How long a gone launcher's agent may stay silent before it counts as gone too. */
+export const LAUNCHER_SILENCE_MS = 24 * 60 * 60 * 1000;
+
+function latestWrite(files: string[]): number | null {
+  let latest: number | null = null;
+  for (const f of files) {
+    try { latest = Math.max(latest ?? 0, statSync(f).mtimeMs); } catch { /* missing */ }
+  }
+  return latest;
 }
 
 function recentlyWritten(files: string[], now: number): boolean {
@@ -487,7 +650,7 @@ function recentlyWritten(files: string[], now: number): boolean {
 /** Whether any task in this worktree is still active. */
 export function worktreeActiveTask(db: DB, path: string): { id: string; status: string } | undefined {
   return db.get<{ id: string; status: string }>(
-    `SELECT id, status FROM tasks WHERE worktree_path = ? AND status IN (${ACTIVE}) LIMIT 1`, [path]) ?? undefined;
+    `SELECT id, status FROM tasks WHERE ${inWorktree(path).sql} AND status IN (${ACTIVE}) LIMIT 1`, inWorktree(path).params) ?? undefined;
 }
 
 /**
@@ -496,14 +659,14 @@ export function worktreeActiveTask(db: DB, path: string): { id: string; status: 
  * only when asked — with git's safe delete, which refuses an unmerged
  * branch, unless `force`.
  */
-export function removeWorktree(
+export async function removeWorktree(
   path: string, branch: string, repo: string | null,
   opts: {
     deleteBranch: boolean; force: boolean;
     /** False: leave the directory alone, only the branch. */ touchDirectory?: boolean;
     /** The recorded identity: a different worktree at this path is never touched. */ gitDir?: string | null;
   },
-): RemoveOutcome {
+): Promise<RemoveOutcome> {
   // The repository was recorded when the worktree was made, because once the
   // worktree is gone it can no longer be asked — and "remove the worktree
   // now, delete the merged branch later" is the ordinary flow.
@@ -520,7 +683,7 @@ export function removeWorktree(
       // uncommitted changes, since they are usually regenerable.
       // --untracked-files explicitly: a user's status.showUntrackedFiles=no
       // would otherwise hide untracked and ignored files alike.
-      const status = git(["-C", path, "status", "--porcelain", "--ignored", "--untracked-files=normal"]);
+      const status = await git(["-C", path, "status", "--porcelain", "--ignored", "--untracked-files=normal"]);
       if (status.code !== 0) {
         return { ok: false, error: `could not read the worktree's status: ${status.err}`, code: "git_failed" };
       }
@@ -532,7 +695,7 @@ export function removeWorktree(
       // status even when edited, so a "clean" status proves nothing about
       // them. `git ls-files -v` tags them (measured): a lowercase tag for
       // assume-unchanged, "S" for skip-worktree.
-      const flags = git(["-C", path, "ls-files", "-v"]);
+      const flags = await git(["-C", path, "ls-files", "-v"]);
       if (flags.code !== 0) return { ok: false, error: `could not read the worktree's index: ${flags.err}`, code: "git_failed" };
       const hidden = flags.out.split(/\r?\n/).filter((l) => /^[a-z] /.test(l) || l.startsWith("S "));
       if (hidden.length > 0) {
@@ -550,10 +713,10 @@ export function removeWorktree(
           code: "ignored_files",
         };
       }
-      const lost = unreferencedHead(path);
+      const lost = await unreferencedHead(path, opts.deleteBranch ? null : branch);
       if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
     }
-    const rm = git(["-C", repo ?? path, "worktree", "remove", ...(opts.force ? ["--force"] : []), path]);
+    const rm = await git(["-C", repo ?? path, "worktree", "remove", ...(opts.force ? ["--force"] : []), path]);
     if (rm.code !== 0) return { ok: false, error: `git worktree remove failed: ${rm.err || rm.out}`, code: "git_failed" };
   }
 
@@ -581,10 +744,10 @@ export function removeWorktree(
       // Its registration can be the only thing still referencing commits
       // made on a detached HEAD there; unregistering would orphan them.
       if (!opts.force) {
-        const lost = registeredHeadUnreferenced(repo, target, opts.gitDir);
+        const lost = await registeredHeadUnreferenced(repo, target, opts.gitDir, opts.deleteBranch ? null : branch);
         if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
       }
-      const rm = git(["-C", repo, "worktree", "remove", target]);
+      const rm = await git(["-C", repo, "worktree", "remove", target]);
       if (rm.code !== 0 && !/is not a working tree/i.test(rm.err)) {
         return { ok: false, error: `could not unregister the missing worktree ${target}: ${rm.err || rm.out}`, code: "git_failed" };
       }
@@ -593,7 +756,7 @@ export function removeWorktree(
 
   let branchDeleted = false;
   if (opts.deleteBranch && repo) {
-    const del = git(["-C", repo, "branch", opts.force ? "-D" : "-d", branch]);
+    const del = await git(["-C", repo, "branch", opts.force ? "-D" : "-d", branch]);
     if (del.code !== 0) {
       return { ok: false, error: `the worktree was removed, but branch ${branch} was kept: ${del.err || del.out} (pass force: true to delete an unmerged branch)`, code: "unmerged_branch" };
     }

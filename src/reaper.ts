@@ -248,7 +248,10 @@ export async function pruneWorktrees(
   const cutoff = now - days * 24 * 60 * 60 * 1000;
   // One row per worktree: a continuation works in its parent's worktree, so
   // the worktree is idle only when ALL its tasks are finished, and old only
-  // when the LAST of them is.
+  // when the LAST of them is. "Active" is the same list remove_worktree uses
+  // (ACTIVE in tools/worktree.ts): a needs_approval row never runs later —
+  // approval leads to a new dispatch — so counting it kept the worktree
+  // forever.
   // Resumed where the last pass stopped (by path), like output retention:
   // worktrees it keeps skipping can never hold back the ones after them.
   const rows = db.all<{ path: string; branch: string; repo: string | null; gitdir: string | null }>(
@@ -256,7 +259,7 @@ export async function pruneWorktrees(
        FROM tasks
       WHERE worktree_path IS NOT NULL AND worktree_removed_at IS NULL AND worktree_path > ?
       GROUP BY worktree_path
-     HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running', 'needs_approval') THEN 1 ELSE 0 END) = 0
+     HAVING sum(CASE WHEN status IN ('pending', 'claimed', 'running') THEN 1 ELSE 0 END) = 0
         AND max(coalesce(completed_at, created_at)) < ?
       ORDER BY worktree_path
       LIMIT ?`,
@@ -290,7 +293,7 @@ export async function pruneWorktrees(
       skippedWorktrees.set(w.path, now + SKIP_RETRY_MS);
       continue;
     }
-    const out = removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false, gitDir: w.gitdir });
+    const out = await removeWorktree(w.path, w.branch, w.repo, { deleteBranch: false, force: false, gitDir: w.gitdir });
     if (!out.ok) {
       // Dirty, unreferenced commits, or git refused: someone's work, or
       // something to look at by hand. Released, and asked again later.

@@ -145,6 +145,26 @@ Check "bin dir not added twice" (@($up.Split(";") | Where-Object { $_ -eq (Join-
 $calls = (Calls $w) -join "`n"
 Check "claude 'already exists' answered by remove + add" ($calls -match "claude mcp remove cempala --scope user" -and $r.Out -match "claude mcp add succeeded") $r.Out
 Check "superseded binary swept (not in use)" (-not (Get-ChildItem (Join-Path $w.Home ".cempala\bin") -Filter "cempala.exe.old-*"))
+
+# An install by an older cempala left the 1.x-layout entry (mcp.cempala); on
+# OpenCode 2.x the installer registers mcp.servers.cempala and then drops the
+# stale one, keeping the file's other content.
+$ocDir = Join-Path $w.Home ".config\opencode"
+New-Item -ItemType Directory -Force -Path $ocDir | Out-Null
+$ocFile = Join-Path $ocDir "opencode.jsonc"
+$oldBin = 'C:\\old\\cempala.exe'
+Set-Content -Path $ocFile -Encoding utf8 -Value @"
+{
+  // kept
+  "mcp": {
+    "cempala": { "type": "local", "command": ["$oldBin"] },
+    "servers": { "cempala": { "type": "local", "command": ["C:\\new\\cempala.exe"] } }
+  }
+}
+"@
+$r = Invoke-Install $w @{ CEMPALA_INSTALL_ARCH = "x64" }
+$oc = Get-Content -Raw $ocFile
+Check "upgrade on OpenCode 2.x drops the stale 1.x-layout entry" (($r.Code -eq 0) -and ($oc -notmatch [regex]::Escape("old")) -and ($oc -match "// kept") -and ($oc -match [regex]::Escape("new"))) "$($r.Out)`n$oc"
 Remove-World $w
 
 Write-Host "== upgrade while the old binary is running (locked)"
