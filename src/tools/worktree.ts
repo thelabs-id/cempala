@@ -187,7 +187,7 @@ function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string 
     // reflog (reachable from the main repository as worktrees/<name>/HEAD):
     // a commit made detached and then left by switching back survives only
     // there, and unregistering deletes it.
-    if (gitDir) return commitsOnlyHere(repo, join(gitDir, "logs", "HEAD"), head ? [head] : []);
+    if (gitDir) return commitsOnlyHere(repo, join(gitDir, "logs", "HEAD"), head ? [head] : [], `worktrees/${basename(gitDir)}/HEAD`);
     // A row older than the identity column: which admin directory holds this
     // worktree's reflog is not known, so whether it alone keeps commits
     // cannot be checked. That is the caller's call to make.
@@ -203,15 +203,16 @@ function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string 
  * they would become garbage. A clean status is not enough.
  */
 function unreferencedHead(path: string): string | null {
+  // No current tip (an unborn branch after `git switch --orphan`) does not
+  // mean nothing to lose: earlier commits can still be in the reflog.
   const head = git(["-C", path, "rev-parse", "--verify", "HEAD"]);
-  if (head.code !== 0) return null; // no commit checked out: nothing to lose
   // Not only the current HEAD: everything the worktree's HEAD has pointed
   // at. An agent can commit on a detached HEAD and then switch back to its
   // branch — the worktree is clean, and those commits survive only in this
   // worktree's HEAD reflog, which removal deletes with it.
   const logFile = git(["-C", path, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD"]);
   if (logFile.code !== 0) return `could not locate the worktree's reflog (${logFile.err}); pass force: true to remove it anyway`;
-  return commitsOnlyHere(path, logFile.out, [head.out]);
+  return commitsOnlyHere(path, logFile.out, head.code === 0 ? [head.out] : [], "HEAD");
 }
 
 /**
@@ -223,15 +224,29 @@ function unreferencedHead(path: string): string | null {
  * (--ignore-missing); a check that cannot finish refuses rather than
  * guessing. Null when nothing would be lost.
  */
-function commitsOnlyHere(gitCwd: string, logFile: string, extra: string[]): string | null {
-  let text = "";
-  if (existsSync(logFile)) {
-    try { text = readFileSync(logFile, "utf-8"); } catch (e) {
-      return `could not read the worktree's reflog (${(e as Error).message}); pass force: true to remove it anyway`;
+function commitsOnlyHere(gitCwd: string, logFile: string, extra: string[], walkRef: string): string | null {
+  let fromLog: string[];
+  const format = git(["-C", gitCwd, "rev-parse", "--show-ref-format"]);
+  if (format.code === 0 && format.out !== "files") {
+    // Not the files backend (reftable): reflogs live in binary tables, with
+    // no logs/HEAD to read. Git's own walk is the way in; it lists each
+    // entry's new value. (A git too old for --show-ref-format has only the
+    // files backend.)
+    const walk = git(["-C", gitCwd, "log", "-g", "--format=%H", walkRef]);
+    if (walk.code !== 0 && !/does not have any commits|unknown revision|bad revision|no reflog/i.test(walk.err)) {
+      return `could not read the worktree's reflog (${walk.err || walk.out}); pass force: true to remove it anyway`;
     }
+    fromLog = walk.code === 0 ? walk.out.split(/\r?\n/).filter(Boolean) : [];
+  } else {
+    let text = "";
+    if (existsSync(logFile)) {
+      try { text = readFileSync(logFile, "utf-8"); } catch (e) {
+        return `could not read the worktree's reflog (${(e as Error).message}); pass force: true to remove it anyway`;
+      }
+    }
+    fromLog = text.split(/\r?\n/).flatMap((line) => line.split(" ").slice(0, 2))
+      .filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha));
   }
-  const fromLog = text.split(/\r?\n/).flatMap((line) => line.split(" ").slice(0, 2))
-    .filter((sha) => /^[0-9a-f]{40,64}$/.test(sha) && !/^0+$/.test(sha));
   const tips = [...new Set([...extra, ...fromLog])];
   for (let i = 0; i < tips.length; i += 400) {
     const lost = git(["-C", gitCwd, "rev-list", "--ignore-missing", "--max-count=1", ...tips.slice(i, i + 400), "--not", "--branches", "--tags"]);

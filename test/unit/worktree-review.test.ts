@@ -909,3 +909,42 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 15", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 16", () => {
+  test("an unborn HEAD (switch --orphan) does not skip the reflog", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "orphan10-task");
+      git(wt.path, "checkout", "-q", "--detach");
+      writeFileSync(join(wt.path, "detached.txt"), "x");
+      git(wt.path, "add", "-A");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "before orphan");
+      git(wt.path, "switch", "-q", "--orphan", "empty-start");
+      expect(git(wt.path, "status", "--porcelain")).toBe("");
+      const r = await removeTaskWorktree(env.db, { task_id: "orphan10-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+    } finally { cleanup(); }
+  }));
+
+  test.skipIf(GIT_VERSION < 2045)("a reftable repository's reflog is still checked", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const rt = join(repo, "..", "rt");
+      git(join(repo, ".."), "init", "-q", "-b", "main", "--ref-format=reftable", rt);
+      writeFileSync(join(rt, "f.txt"), "x");
+      git(rt, "add", "-A");
+      git(rt, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "i");
+      const wt = recorded(env, cfg, rt, "reftabl0-task");
+      expect(git(wt.path, "rev-parse", "--show-ref-format")).toBe("reftable");
+      git(wt.path, "checkout", "-q", "--detach");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "left behind");
+      git(wt.path, "checkout", "-q", wt.branch);
+      const r = await removeTaskWorktree(env.db, { task_id: "reftabl0-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      // And once the directory is gone, through the main repository.
+      rmSync(wt.path, { recursive: true, force: true });
+      const gone = await removeTaskWorktree(env.db, { task_id: "reftabl0-task" });
+      expect(!gone.ok && gone.code).toBe("unreferenced_commits");
+    } finally { cleanup(); }
+  }));
+});
