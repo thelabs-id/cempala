@@ -835,3 +835,38 @@ describe.skipIf(!HAS_GIT)("worktree review fixes, round 13", () => {
     } finally { cleanup(); }
   }));
 });
+
+describe.skipIf(!HAS_GIT)("worktree review fixes, round 14", () => {
+  test("force never overrides a certainly-running row hidden behind an unconfirmed one", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    const out = join(repo, "..", "quiet.log");
+    try {
+      const wt = recorded(env, cfg, repo, "mixed000-task", Date.now() - 1000);
+      writeFileSync(out, "no verdict\n");
+      utimesSync(out, new Date(Date.now() - 2 * 60 * 60 * 1000), new Date(Date.now() - 2 * 60 * 60 * 1000));
+      // First row: a gone launcher, exit unconfirmed. Second: a continuation still running (this process).
+      env.db.run(`UPDATE tasks SET pid = 2147483000, pid_is_agent = 0, output_file = ? WHERE id = 'mixed000-task'`, [out]);
+      env.db.run(`INSERT INTO tasks(id, description, cwd, status, via, created_at, completed_at, worktree_path, pid, pid_is_agent)
+                  VALUES ('mixed-child', 'w', ?, 'completed', 'dispatch', 1, ?, ?, ?, 1)`, [wt.runCwd, Date.now(), wt.path, process.pid]);
+      const r = await removeTaskWorktree(env.db, { task_id: "mixed000-task", force: true });
+      expect(!r.ok && r.code).toBe("process_running");
+      expect(existsSync(wt.path)).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test("a worktree deleted by hand keeps reflog-only detached commits from being unregistered", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const wt = recorded(env, cfg, repo, "rlmiss00-task");
+      git(wt.path, "checkout", "-q", "--detach");
+      writeFileSync(join(wt.path, "detached.txt"), "x");
+      git(wt.path, "add", "-A");
+      git(wt.path, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "-m", "left behind");
+      git(wt.path, "checkout", "-q", wt.branch);
+      rmSync(wt.path, { recursive: true, force: true });
+      const r = await removeTaskWorktree(env.db, { task_id: "rlmiss00-task" });
+      expect(!r.ok && r.code).toBe("unreferenced_commits");
+      expect(git(repo, "worktree", "list", "--porcelain")).toContain(basename(wt.path));
+    } finally { cleanup(); }
+  }));
+});

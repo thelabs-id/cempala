@@ -174,7 +174,7 @@ export type RemoveOutcome =
  * holds a detached HEAD that no branch or tag contains (read from
  * `git worktree list --porcelain`). Null when unregistering loses nothing.
  */
-function registeredHeadUnreferenced(repo: string, path: string): string | null {
+function registeredHeadUnreferenced(repo: string, path: string, gitDir?: string | null): string | null {
   const list = git(["-C", repo, "worktree", "list", "--porcelain"]);
   if (list.code !== 0) return `could not read the worktree registrations (${list.err})`;
   const want = canonicalize(path);
@@ -182,14 +182,14 @@ function registeredHeadUnreferenced(repo: string, path: string): string | null {
     const lines = block.split(/\r?\n/);
     const wt = lines.find((l) => l.startsWith("worktree "))?.slice("worktree ".length);
     if (!wt || canonicalize(wt) !== want) continue;
-    if (!lines.includes("detached")) return null;
     const head = lines.find((l) => l.startsWith("HEAD "))?.slice("HEAD ".length);
-    if (!head) return null;
-    const refs = git(["-C", repo, "for-each-ref", "--count=1", "--contains", head, "refs/heads/", "refs/tags/"]);
-    if (refs.code !== 0) return `could not check whether ${head.slice(0, 12)} is on a branch (${refs.err})`;
-    return refs.out === ""
-      ? `the removed worktree's registration holds a detached HEAD (${head.slice(0, 12)}) on no branch or tag; unregistering it would leave those commits unreferenced — create a branch at ${head.slice(0, 12)}, or pass force: true`
-      : null;
+    // Its HEAD and, when its admin directory is known, its whole HEAD
+    // reflog (reachable from the main repository as worktrees/<name>/HEAD):
+    // a commit made detached and then left by switching back survives only
+    // there, and unregistering deletes it.
+    if (gitDir) return commitsOnlyHere(repo, `worktrees/${basename(gitDir)}/HEAD`, head ? [head] : []);
+    if (!head || !lines.includes("detached")) return null;
+    return commitsOnlyHere(repo, head, [head]);
   }
   return null; // not registered: nothing references anything through it
 }
@@ -207,13 +207,28 @@ function unreferencedHead(path: string): string | null {
   // at. An agent can commit on a detached HEAD and then switch back to its
   // branch — the worktree is clean, and those commits survive only in this
   // worktree's HEAD reflog, which removal deletes with it.
-  const reflog = git(["-C", path, "log", "-g", "--format=%H", "-n", "1000", "HEAD"]);
-  const tips = [...new Set([head.out, ...(reflog.code === 0 ? reflog.out.split(/\r?\n/).filter(Boolean) : [])])];
-  const lost = git(["-C", path, "rev-list", "--max-count=1", ...tips, "--not", "--branches", "--tags"]);
-  if (lost.code !== 0) return `could not check whether the worktree's commits are on a branch (${lost.err})`;
-  return lost.out === ""
-    ? null
-    : `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag (made on a detached HEAD), so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
+  return commitsOnlyHere(path, "HEAD", [head.out]);
+}
+
+/**
+ * Whether any commit in `reflogRef`'s reflog (plus `extra`) is on no
+ * branch or tag. The WHOLE reflog, in batches; a check that cannot finish
+ * refuses rather than guessing. Null when nothing would be lost.
+ */
+function commitsOnlyHere(gitCwd: string, reflogRef: string, extra: string[]): string | null {
+  const reflog = git(["-C", gitCwd, "log", "-g", "--format=%H", reflogRef]);
+  if (reflog.code !== 0 && !/does not have any commits|unknown revision|bad revision|no reflog/i.test(reflog.err)) {
+    return `could not read the worktree's reflog (${reflog.err || reflog.out}); pass force: true to remove it anyway`;
+  }
+  const tips = [...new Set([...extra, ...(reflog.code === 0 ? reflog.out.split(/\r?\n/).filter(Boolean) : [])])];
+  for (let i = 0; i < tips.length; i += 400) {
+    const lost = git(["-C", gitCwd, "rev-list", "--max-count=1", ...tips.slice(i, i + 400), "--not", "--branches", "--tags"]);
+    if (lost.code !== 0) return `could not check whether the worktree's commits are on a branch (${lost.err}); pass force: true to remove it anyway`;
+    if (lost.out !== "") {
+      return `commit ${lost.out.slice(0, 12)} in this worktree is on no branch or tag (made on a detached HEAD), so removing the worktree would leave it unreferenced; create a branch for it, or pass force: true`;
+    }
+  }
+  return null;
 }
 
 const ACTIVE = "'pending', 'claimed', 'running'";
@@ -366,6 +381,10 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
     `SELECT id, pid, pid_start_token AS token, coalesce(completed_at, started_at, created_at) AS at,
             pid_is_agent AS agent, output_file AS out
        FROM tasks WHERE worktree_path = ? AND pid IS NOT NULL`, [path]);
+  // Every row is looked at: an unconfirmed one must not hide a later row
+  // whose process is certainly running (a continuation, say) — force may
+  // override the first, never the second.
+  let unconfirmed: { id: string; pid: number; certain: boolean } | undefined;
   for (const r of rows) {
     // The recorded process, or (POSIX) anything still running in its
     // process group: an agent that exited after starting a background job
@@ -383,7 +402,8 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // working in the worktree.
       if (r.agent === 0) {
         const gone = launcherGone(r, now);
-        if (gone) return gone;
+        if (gone?.certain) return gone;
+        unconfirmed ??= gone;
       }
       continue;
     }
@@ -397,7 +417,8 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
       // and a gone LAUNCHER still says nothing about the agent behind it.
       if (r.agent === 0) {
         const gone = launcherGone(r, now);
-        if (gone) return gone;
+        if (gone?.certain) return gone;
+        unconfirmed ??= gone;
       }
       continue;
     }
@@ -405,7 +426,7 @@ export async function worktreeLiveProcess(db: DB, path: string, now: number = Da
     // likely been reused and would otherwise block removal for good.
     if (r.at >= now - 60 * 60 * 1000) return { id: r.id, pid: r.pid, certain: true };
   }
-  return undefined;
+  return unconfirmed;
 }
 
 /**
@@ -522,7 +543,7 @@ export function removeWorktree(
       // Its registration can be the only thing still referencing commits
       // made on a detached HEAD there; unregistering would orphan them.
       if (!opts.force) {
-        const lost = registeredHeadUnreferenced(repo, target);
+        const lost = registeredHeadUnreferenced(repo, target, opts.gitDir);
         if (lost) return { ok: false, error: lost, code: "unreferenced_commits" };
       }
       const rm = git(["-C", repo, "worktree", "remove", target]);
