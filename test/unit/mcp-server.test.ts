@@ -59,7 +59,10 @@ async function startServer(env?: Record<string, string | undefined>): Promise<Se
   })();
 
   const readOne = async (): Promise<JsonRpcResponse | null> => {
-    const deadline = Date.now() + 5000;
+    // 20 s: the first reply includes the server's cold start (Bun compiling
+    // the TypeScript), which took over 5 s on a loaded Windows CI runner.
+    // The test's own 30 s timeout still catches a server that never answers.
+    const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       const idx = buf.indexOf("\n");
       if (idx >= 0) {
