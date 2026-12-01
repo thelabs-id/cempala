@@ -251,3 +251,78 @@ BEGIN
    WHERE id = NEW.id;
 END;
 `;
+
+/**
+ * One active run per agent session, enforced by the database.
+ *
+ * continue_task refuses a session that already has a pending, claimed or
+ * running row (`session_busy`), but that check is a read, and the row that
+ * would make the session busy is inserted later, by dispatch, after awaited
+ * git work for a worktree continuation. Two continuations of one session
+ * with different request keys could both pass the read and both resume it:
+ * two histories that never see each other's turns, and in a worktree two
+ * agents editing one tree. This index makes the insert itself the check, so
+ * the second one fails whichever server process it came from.
+ *
+ * The status list is the same one continue_task's read uses
+ * (ACTIVE_SESSION_STATUSES); keep the two in step.
+ *
+ * Kept out of POST_MIGRATION_SQL on purpose: a database that already holds
+ * two active rows for one session (the race this prevents, left by an older
+ * build) cannot take a unique index, and failing that statement would roll
+ * back the whole migration and stop the server opening at all. The client
+ * creates it only when no such pair exists, and tries again on every open;
+ * until then ACTIVE_SESSION_TRIGGER_SQL enforces the same rule.
+ */
+export const ACTIVE_SESSION_STATUSES = ["pending", "claimed", "running"] as const;
+
+export const ACTIVE_SESSION_INDEX_NAME = "idx_tasks_active_session";
+
+const ACTIVE_SESSION_SQL_LIST = ACTIVE_SESSION_STATUSES.map((s) => `'${s}'`).join(", ");
+
+export const ACTIVE_SESSION_INDEX_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS ${ACTIVE_SESSION_INDEX_NAME}
+  ON tasks(agent_session_id)
+  WHERE agent_session_id IS NOT NULL AND status IN (${ACTIVE_SESSION_SQL_LIST});
+`;
+
+/**
+ * The same rule as the index, as triggers — installed on every open, whatever
+ * the data. The index cannot be built while an older build's duplicate pair
+ * exists, and without these that one pair would leave every session
+ * unprotected until some server reopened the database after it settled.
+ * A trigger refuses a NEW active row for a busy session but lets rows that
+ * are already active move on (pending → running → finished), so an existing
+ * pair can still settle. SQLite runs one writer at a time, so the check and
+ * the write cannot interleave with another connection's.
+ *
+ * The message is worded like the index's own error, so
+ * isActiveSessionCollision recognises both.
+ */
+export const ACTIVE_SESSION_TRIGGER_SQL = `
+CREATE TRIGGER IF NOT EXISTS tasks_one_active_session_insert
+BEFORE INSERT ON tasks
+WHEN NEW.agent_session_id IS NOT NULL
+ AND NEW.status IN (${ACTIVE_SESSION_SQL_LIST})
+ AND EXISTS (SELECT 1 FROM tasks WHERE agent_session_id = NEW.agent_session_id AND status IN (${ACTIVE_SESSION_SQL_LIST}))
+BEGIN
+  SELECT RAISE(ABORT, 'UNIQUE constraint failed: tasks.agent_session_id (one active run per agent session)');
+END;
+
+CREATE TRIGGER IF NOT EXISTS tasks_one_active_session_update
+BEFORE UPDATE OF status, agent_session_id ON tasks
+WHEN NEW.agent_session_id IS NOT NULL
+ AND NEW.status IN (${ACTIVE_SESSION_SQL_LIST})
+ AND (OLD.status NOT IN (${ACTIVE_SESSION_SQL_LIST}) OR OLD.agent_session_id IS NOT NEW.agent_session_id)
+ AND EXISTS (SELECT 1 FROM tasks WHERE id != NEW.id AND agent_session_id = NEW.agent_session_id AND status IN (${ACTIVE_SESSION_SQL_LIST}))
+BEGIN
+  SELECT RAISE(ABORT, 'UNIQUE constraint failed: tasks.agent_session_id (one active run per agent session)');
+END;
+`;
+
+/** Sessions that already have more than one active row; the index cannot be built while any exist. */
+export const ACTIVE_SESSION_DUPLICATES_SQL = `
+SELECT agent_session_id FROM tasks
+ WHERE agent_session_id IS NOT NULL AND status IN (${ACTIVE_SESSION_SQL_LIST})
+ GROUP BY agent_session_id HAVING COUNT(*) > 1 LIMIT 1;
+`;

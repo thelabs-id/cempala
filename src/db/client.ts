@@ -12,7 +12,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { mkdirSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
-import { SCHEMA_SQL, COLUMN_MIGRATIONS, POST_MIGRATION_SQL } from "./schema.ts";
+import { SCHEMA_SQL, COLUMN_MIGRATIONS, POST_MIGRATION_SQL, ACTIVE_SESSION_INDEX_SQL, ACTIVE_SESSION_DUPLICATES_SQL, ACTIVE_SESSION_TRIGGER_SQL } from "./schema.ts";
 
 export type SqlParam = SQLQueryBindings | null | undefined;
 export type SqlParams = SqlParam[];
@@ -139,6 +139,12 @@ export function openDatabase(dbPath: string): DB {
     }
     // Needs the columns above, so it cannot live in SCHEMA_SQL.
     raw.exec(POST_MIGRATION_SQL);
+    // One active run per agent session. The triggers always (they let an
+    // existing duplicate pair settle); the index only when the data allows
+    // it, since a pair left by an older build would make the CREATE fail and
+    // roll back everything above.
+    raw.exec(ACTIVE_SESSION_TRIGGER_SQL);
+    if (!raw.prepare(ACTIVE_SESSION_DUPLICATES_SQL).get()) raw.exec(ACTIVE_SESSION_INDEX_SQL);
   }).immediate();
 
   const db: DB = {

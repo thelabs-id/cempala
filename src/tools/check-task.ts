@@ -5,7 +5,7 @@
 // exited but the row wasn't updated (edge case — e.g. server restarted),
 // reconcile from `output_file` and update the row.
 
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import type { DB } from "../db/client.ts";
 import { parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask } from "./task-liveness.ts";
@@ -13,6 +13,26 @@ import type { Result } from "./send-message.ts";
 
 export interface CheckTaskInput {
   task_id: string;
+  /**
+   * Opt-in: also return the last N lines the agent wrote to stdout and to
+   * stderr, so a caller can see what a long run is doing. Capped at
+   * MAX_TAIL_LINES lines and MAX_TAIL_CHARS characters per stream.
+   */
+  tail_lines?: number | null;
+}
+
+/** Most lines `tail_lines` returns per stream. */
+export const MAX_TAIL_LINES = 50;
+/** Most characters `tail_lines` returns per stream; agent event lines can be long. */
+export const MAX_TAIL_CHARS = 4_000;
+/** How much of each capture file is read to find those lines. */
+const TAIL_READ_BYTES = 64 * 1024;
+
+export interface OutputTail {
+  stdout: string;
+  stderr: string;
+  /** True when either stream had more than was returned. */
+  truncated: boolean;
 }
 
 export interface CheckTaskOutput {
@@ -46,6 +66,25 @@ export interface CheckTaskOutput {
   terminated: boolean;
   /** Set when a cancel was requested, confirmed or not. */
   cancel_requested_at: number | null;
+  /** For a continuation: the task whose agent session it resumed. */
+  parent_task_id: string | null;
+  /** What network restriction the run was actually started under. Null when it never started. */
+  network_enforcement: string | null;
+  /**
+   * Milliseconds since the run started — until it finished, for a finished
+   * one. Null when it never started.
+   */
+  elapsed_ms: number | null;
+  /**
+   * Unix ms of the newest modification time of the agent's non-empty
+   * captured stdout or stderr. Best-effort: on Windows it can lag while the
+   * agent still holds the file open. On a running task, how long ago this
+   * was is evidence of whether it is still doing something — though a quiet
+   * agent can still be thinking. Null when nothing was captured.
+   */
+  last_output_at: number | null;
+  /** Only when `tail_lines` was asked for and the output is still on disk. */
+  output_tail?: OutputTail;
 }
 
 /** How long a running row may lack a pid before it is judged as dead. */
@@ -54,10 +93,11 @@ const LAUNCH_GRACE_MS = 30_000;
 /** One projection for every read, so a caller gets the same shape whichever branch answered. */
 const TASK_COLUMNS =
   "id AS task_id, description, created_by, assigned_to, cwd, status, result, exit_code, " +
-  "started_at, completed_at, pid, output_file, via, cancelled_at, cancel_requested_at, terminated_at, read_only_enforcement, worktree_path, worktree_branch";
+  "started_at, completed_at, pid, output_file, via, cancelled_at, cancel_requested_at, terminated_at, read_only_enforcement, worktree_path, worktree_branch, " +
+  "parent_task_id, network_enforcement";
 
 /** The row as read: `cancelled_at` becomes the `cancelled` flag; `pid_is_agent` is internal. */
-type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated"> & {
+type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated" | "elapsed_ms" | "last_output_at" | "output_tail"> & {
   cancelled_at: number | null; terminated_at: number | null; pid_is_agent?: number | null;
 };
 
@@ -65,6 +105,19 @@ export function checkTask(db: DB, input: CheckTaskInput): Result<CheckTaskOutput
   if (!input.task_id) {
     return { ok: false, error: "task_id is required", code: "invalid_input" };
   }
+  const tl = input.tail_lines;
+  if (tl !== undefined && tl !== null && (typeof tl !== "number" || !Number.isInteger(tl) || tl < 0)) {
+    return { ok: false, error: `tail_lines must be a non-negative integer (got ${JSON.stringify(tl)})`, code: "invalid_input" };
+  }
+  const tailLines = Math.min(tl ?? 0, MAX_TAIL_LINES);
+  const result = checkTaskRow(db, input.task_id);
+  if (!result.ok || tailLines === 0) return result;
+  const tail = outputTail(result.data.output_file, tailLines);
+  return tail ? { ok: true, data: { ...result.data, output_tail: tail } } : result;
+}
+
+function checkTaskRow(db: DB, taskId: string): Result<CheckTaskOutput> {
+  const input = { task_id: taskId };
   const row = db.get<TaskRow>(
     `SELECT ${TASK_COLUMNS}, pid_is_agent FROM tasks WHERE id = ?`, [input.task_id],
   );
@@ -149,7 +202,89 @@ export function checkTask(db: DB, input: CheckTaskInput): Result<CheckTaskOutput
 
 function toOutput(row: TaskRow): CheckTaskOutput {
   const { pid_is_agent: _internal, cancelled_at, terminated_at, ...data } = row;
-  return { ...data, cancelled: cancelled_at !== null, terminated: terminated_at !== null };
+  const touched = lastWrite(row.output_file);
+  return {
+    ...data,
+    cancelled: cancelled_at !== null,
+    terminated: terminated_at !== null,
+    elapsed_ms: row.started_at === null ? null : Math.max(0, (row.completed_at ?? Date.now()) - row.started_at),
+    last_output_at: touched === null ? null : Math.round(touched),
+  };
+}
+
+/**
+ * When the agent last wrote to either capture stream, from file mtimes.
+ *
+ * Empty files are skipped: launch creates both before the agent has written
+ * anything, so their mtime is the launch, not output. Best-effort beyond
+ * that — on Windows a file's write time may lag while a process still holds
+ * it open — which is why this is reported as evidence, never as a verdict.
+ * (Task liveness uses its own reading, lastActivity, and is not changed.)
+ */
+function lastWrite(outputFile: string | null): number | null {
+  if (!outputFile) return null;
+  let latest: number | null = null;
+  for (const f of [outputFile, `${outputFile}.err`]) {
+    try {
+      const st = statSync(f);
+      if (st.size > 0 && (latest === null || st.mtimeMs > latest)) latest = st.mtimeMs;
+    } catch { /* not there */ }
+  }
+  return latest;
+}
+
+/**
+ * The last `lines` lines of each capture stream, bounded. Null when there is
+ * no capture to read (never captured, or pruned by retention). Raw agent
+ * output: for most agents that is their JSON event stream, as written —
+ * whitespace and blank lines kept; only the line breaks themselves (LF or
+ * CRLF) are normalised to LF.
+ */
+function outputTail(outputFile: string | null, lines: number): OutputTail | null {
+  if (!outputFile || (!existsSync(outputFile) && !existsSync(`${outputFile}.err`))) return null;
+  const out = tailOf(outputFile, lines);
+  const err = tailOf(`${outputFile}.err`, lines);
+  return { stdout: out.text, stderr: err.text, truncated: out.cut || err.cut };
+}
+
+/**
+ * The last `lines` lines of one file, read from a bounded window at its end.
+ * Its own reader rather than readCaptureTail: that one drops everything up
+ * to the window's first line break (right for a parser, which needs whole
+ * lines), so one line longer than the window came back as nothing at all,
+ * and it cannot say whether it clipped. Here a partial first line is kept,
+ * and `cut` is decided from the same file descriptor the bytes came from.
+ */
+function tailOf(file: string, lines: number): { text: string; cut: boolean } {
+  let fd: number | null = null;
+  try {
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, TAIL_READ_BYTES);
+    const buf = Buffer.alloc(len);
+    const n = len > 0 ? readSync(fd, buf, 0, len, size - len) : 0;
+    let text = buf.subarray(0, n).toString("utf-8");
+    let cut = size > n;
+    // One line terminator at the very end ends the last line; it is not
+    // another, empty line. Anything before it is kept as written.
+    text = text.replace(/\r?\n$/, "");
+    if (!text) return { text: "", cut };
+    const all = text.split(/\r?\n/);
+    if (all.length > lines) cut = true;
+    let kept = all.slice(-lines).join("\n");
+    if (kept.length > MAX_TAIL_CHARS) {
+      kept = kept.slice(-MAX_TAIL_CHARS);
+      // Never start on the second half of a surrogate pair.
+      const first = kept.charCodeAt(0);
+      if (first >= 0xdc00 && first <= 0xdfff) kept = kept.slice(1);
+      cut = true;
+    }
+    return { text: kept, cut };
+  } catch {
+    return { text: "", cut: false };
+  } finally {
+    if (fd !== null) { try { closeSync(fd); } catch { /* ignore */ } }
+  }
 }
 
 /**
