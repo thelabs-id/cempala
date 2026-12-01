@@ -92,8 +92,8 @@ kill "$watchdog_pid" 2>/dev/null
 grep -q '"protocolVersion"' "$out"
 check "responds to initialize" $?
 
-# All twelve tools must be advertised, not merely some.
-for tool in send_message check_messages create_task claim_task complete_task dispatch check_task list_tasks cancel_task continue_task remove_worktree approve_path; do
+# All fourteen tools must be advertised, not merely some.
+for tool in send_message check_messages create_task claim_task complete_task dispatch check_task list_tasks cancel_task continue_task diff_worktree review remove_worktree approve_path; do
   if ! grep -q "\"$tool\"" "$out"; then
     echo "  FAIL  tools/list advertises $tool"
     failures=$((failures + 1))
@@ -101,7 +101,7 @@ for tool in send_message check_messages create_task claim_task complete_task dis
   fi
 done
 [ "${missing:-0}" = "0" ]
-check "tools/list advertises all 12 tools" $?
+check "tools/list advertises all 14 tools" $?
 
 # A tool call that round-trips proves the stdio transport and bun:sqlite both
 # work — the message must come back out of the database, not just go in.
