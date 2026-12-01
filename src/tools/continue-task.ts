@@ -24,7 +24,7 @@ import type { AppConfig } from "../config.ts";
 import { AGENT_IDS } from "../config.ts";
 import type { Result } from "./send-message.ts";
 import type { AgentId } from "./agent-args.ts";
-import { dispatch, type DispatchDuplicate, type DispatchOutput } from "./dispatch.ts";
+import { dispatch, type DispatchDuplicate, type DispatchKind, type DispatchOutput } from "./dispatch.ts";
 import { findByRequestKey } from "./request-key.ts";
 import { sessionLiveRun, sessionLiveMessage } from "./session-liveness.ts";
 import { extractAgentSessionId, isSafeSessionId, readCaptureHead, readCaptureTail } from "./agent-output.ts";
@@ -66,7 +66,7 @@ interface Parent {
   allowed_tools: string | null;
 }
 
-export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskInput): Promise<Result<ContinueTaskOutput>> {
+export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskInput, extras?: DispatchKind): Promise<Result<ContinueTaskOutput>> {
   if (!input.task_id || typeof input.task_id !== "string" || !input.prompt || typeof input.prompt !== "string") {
     return { ok: false, error: "task_id and prompt are required", code: "invalid_input" };
   }
@@ -231,7 +231,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
     allow_network: allowNetwork,
     read_only: readOnly,
     allowed_tools: allowedTools,
-  }, { resumeSessionId: sessionId, parentTaskId: parent.id, ...(wt ? { worktree: wt } : {}) });
+  }, { resumeSessionId: sessionId, parentTaskId: parent.id, ...(wt ? { worktree: wt } : {}) }, extras);
   if (!r.ok) return r;
   return { ok: true, data: { ...r.data, parent_task_id: parent.id } };
 }

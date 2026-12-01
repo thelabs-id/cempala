@@ -28,6 +28,7 @@ import { cancelTask } from "./tools/cancel-task.ts";
 import { continueTask } from "./tools/continue-task.ts";
 import { removeTaskWorktree } from "./tools/remove-worktree.ts";
 import { diffWorktree } from "./tools/diff-worktree.ts";
+import { review } from "./tools/review.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks, pruneOutputs, pruneWorktrees } from "./reaper.ts";
@@ -372,7 +373,7 @@ const TOOL_DEFS = [
     },
     required: ["target_agent", "prompt", "cwd"],
   }),
-  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited. Every reply carries elapsed_ms and last_output_at (best-effort modification time of the agent's captured output; it can lag on Windows while the agent holds the file open), so a long run that is working can usually be told from one that has gone quiet; pass tail_lines to also see the last lines it wrote.", {
+  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited. Every reply carries elapsed_ms and last_output_at (best-effort modification time of the agent's captured output; it can lag on Windows while the agent holds the file open), so a long run that is working can usually be told from one that has gone quiet; pass tail_lines to also see the last lines it wrote. A completed review carries its parsed review.", {
     type: "object",
     properties: {
       task_id: { type: "string" },
@@ -427,6 +428,21 @@ const TOOL_DEFS = [
       max_patch_chars: { type: ["number", "null"], description: "Cap on the patch, in characters. Default 20000, at most 200000; patch_truncated says when it was cut." },
     },
     required: ["task_id"],
+  }),
+  tool("review", "Pilot. Have another agent review a change, read-only and without network, and get its findings back in a fixed shape: review.findings (severity P0/P1/P2, file, line, title, detail), review.summary and review.verdict (approved / not_approved). Review either a finished worktree-isolated task's change (task_id) or a directory's working tree against a commit (cwd, base; default base HEAD = its uncommitted changes). No change is collected from a place the trust boundary would refuse now: the directory, its repository root, its git directories and the object stores it borrows from must all be inside it. The change goes into the reviewer's prompt as data, and the reviewer runs in that directory to read the surrounding code. Without network means what allow_network: false gives that agent (network_enforcement says how; MCP servers in the agent's own configuration are outside it); a reviewer it cannot be applied to at all is refused before launch (network_unenforceable). previous_review_id re-reviews the change as it is now, in the same place, in the reviewer's own session. At the wait timeout it returns running: collect with check_task, which parses the verdict of a completed review. review is null with review_error when the reply does not end with a valid JSON block; the raw text is in result.", {
+    type: "object",
+    properties: {
+      target_agent: { type: "string", enum: [...AGENT_IDS], description: "The reviewer. It runs read-only and without network (refused when that cannot be enforced); the result's read_only_enforcement and network_enforcement say how." },
+      task_id: { type: ["string", "null"], description: "A finished worktree-isolated task whose change to review. Give this or cwd." },
+      cwd: { type: ["string", "null"], description: "A directory whose working tree to review (only what is under it). Give this or task_id." },
+      base: { type: ["string", "null"], description: "With cwd: the commit to review against, e.g. \"main\". Default \"HEAD\": the uncommitted changes." },
+      focus: { type: ["string", "null"], description: "What the reviewer should pay particular attention to." },
+      previous_review_id: { type: ["string", "null"], description: "An earlier review to continue in the same reviewer session, after fixes." },
+      created_by: { type: ["string", "null"] },
+      wait_seconds: { type: ["number", "null"], description: "Max wait time; capped at 600 (config.dispatch.max_wait_seconds)" },
+      request_key: { type: ["string", "null"], description: "Optional idempotency key, unique per created_by. A retry with the same key returns the original review (status duplicate) only while the change collected for the reviewer is the same: the change is collected again first, so a retry after it changed is request_key_conflict, and one after it was reverted is nothing_to_review. The comparison covers the change as collected, which is bounded: an edit only beyond the patch cap is not seen." },
+    },
+    required: ["target_agent"],
   }),
   tool("remove_worktree", "Remove the git worktree a worktree-isolated task ran in. Refuses while the task is active, and refuses a worktree with uncommitted changes unless force. The task's branch is kept unless delete_branch, and even then only deleted if merged, unless force.", {
     type: "object",
@@ -656,6 +672,8 @@ async function dispatchCall(name: string, args: Record<string, unknown>, db: DB,
       return continueTask(db, cfg, args as unknown as Parameters<typeof continueTask>[2]);
     case "diff_worktree":
       return diffWorktree(db, args as unknown as Parameters<typeof diffWorktree>[1]);
+    case "review":
+      return review(db, cfg, args as unknown as Parameters<typeof review>[2]);
     case "remove_worktree":
       return removeTaskWorktree(db, args as unknown as Parameters<typeof removeTaskWorktree>[1]);
     case "approve_path":

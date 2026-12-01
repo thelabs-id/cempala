@@ -10,6 +10,7 @@ import type { DB } from "../db/client.ts";
 import { parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask } from "./task-liveness.ts";
 import type { Result } from "./send-message.ts";
+import { reviewFromResult, type ParsedReview } from "./review-parse.ts";
 
 export interface CheckTaskInput {
   task_id: string;
@@ -85,6 +86,12 @@ export interface CheckTaskOutput {
   last_output_at: number | null;
   /** Only when `tail_lines` was asked for and the output is still on disk. */
   output_tail?: OutputTail;
+  /** "review" for a task the review tool started; null for a plain task. */
+  task_kind: string | null;
+  /** For a finished review: its parsed findings and verdict, or null when the reply could not be read. */
+  review?: ParsedReview | null;
+  /** Why `review` is null. */
+  review_error?: string;
 }
 
 /** How long a running row may lack a pid before it is judged as dead. */
@@ -94,10 +101,10 @@ const LAUNCH_GRACE_MS = 30_000;
 const TASK_COLUMNS =
   "id AS task_id, description, created_by, assigned_to, cwd, status, result, exit_code, " +
   "started_at, completed_at, pid, output_file, via, cancelled_at, cancel_requested_at, terminated_at, read_only_enforcement, worktree_path, worktree_branch, " +
-  "parent_task_id, network_enforcement";
+  "parent_task_id, network_enforcement, task_kind";
 
 /** The row as read: `cancelled_at` becomes the `cancelled` flag; `pid_is_agent` is internal. */
-type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated" | "elapsed_ms" | "last_output_at" | "output_tail"> & {
+type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated" | "elapsed_ms" | "last_output_at" | "output_tail" | "review" | "review_error"> & {
   cancelled_at: number | null; terminated_at: number | null; pid_is_agent?: number | null;
 };
 
@@ -209,6 +216,7 @@ function toOutput(row: TaskRow): CheckTaskOutput {
     terminated: terminated_at !== null,
     elapsed_ms: row.started_at === null ? null : Math.max(0, (row.completed_at ?? Date.now()) - row.started_at),
     last_output_at: touched === null ? null : Math.round(touched),
+    ...(row.task_kind === "review" && row.status === "completed" ? reviewFromResult(row.result, row.description) : {}),
   };
 }
 

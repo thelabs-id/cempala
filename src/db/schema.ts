@@ -217,6 +217,9 @@ export const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; d
   // for rows recorded before they existed).
   { table: "tasks", column: "policy_allow_network", ddl: "ALTER TABLE tasks ADD COLUMN policy_allow_network INTEGER" },
   { table: "tasks", column: "policy_read_only", ddl: "ALTER TABLE tasks ADD COLUMN policy_read_only INTEGER" },
+  // What kind of task, when not a plain one: "review" (the review tool),
+  // so check_task knows to parse a verdict out of its result.
+  { table: "tasks", column: "task_kind", ddl: "ALTER TABLE tasks ADD COLUMN task_kind TEXT" },
 ];
 
 /**
