@@ -17,7 +17,7 @@
 // pinning the repository, so a path with spaces or a hostile directory name
 // cannot change what runs.
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { ACTIVITY_GRACE_MS, assessTask } from "./task-liveness.ts";
 import type { DB } from "../db/client.ts";
 import { canonicalize, isInside } from "../security/paths.ts";
@@ -124,16 +124,40 @@ const KNOWN_FILTER_COMMANDS = new Set(["git-lfs clean -- %f", "git-lfs smudge --
 async function repoFilterOverrides(dir: string): Promise<string[]> {
   const exe = resolveExecutable("git");
   if (!exe) return [];
-  const r = await run([exe, ...GIT_SAFETY, "-C", dir, "config", "--local", "--includes", "--get-regexp", "^filter\\..+\\.(clean|smudge|process|required)$"]);
-  if (r.code !== 0 || !r.out) return [];
+  // Every scope the repository itself controls: its own config (local) and,
+  // with extensions.worktreeConfig, a worktree's config.worktree (worktree)
+  // — which an agent working in that worktree can write, and which
+  // `--local` alone does not read. Includes are reported under the scope of
+  // the file that includes them.
+  //
+  // -z: records are "scope\0key\nvalue\0", so a value spanning several
+  // lines (which the shell runs whole) is read whole, not just its first
+  // line. Read up to a bound: this is the repository's text.
+  const r = await capturedRun(
+    [exe, ...GIT_SAFETY, "-C", dir, "config", "-z", "--show-scope", "--includes", "--get-regexp", "^(filter\\..+\\.(clean|smudge|process|required)|lfs\\.extension\\..+)$"],
+    gitEnv(), { maxBytes: 1024 * 1024 });
+  if (r.truncated || (r.code !== 0 && r.code !== 1) || !r.out) return [];
   const drivers = new Map<string, boolean>(); // name -> every command is a known one
-  for (const line of r.out.split(/\r?\n/)) {
-    const m = /^filter\.(.+)\.(clean|smudge|process|required)(?: (.*))?$/.exec(line);
+  let lfsExtended = false;
+  const parts = r.out.split("\0");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const scope = parts[i]!;
+    if (scope !== "local" && scope !== "worktree") continue;
+    const entry = parts[i + 1]!;
+    const nl = entry.indexOf("\n");
+    const key = nl < 0 ? entry : entry.slice(0, nl);
+    const value = nl < 0 ? "" : entry.slice(nl + 1);
+    // git-lfs runs the programs its "extensions" name, from inside its own
+    // known clean and smudge commands: with one in the repository's config,
+    // git-lfs itself is repository-controlled.
+    if (key.startsWith("lfs.extension.")) { lfsExtended = true; continue; }
+    const m = /^filter\.(.+)\.(clean|smudge|process|required)$/.exec(key);
     if (!m) continue;
-    const [, name, key, value = ""] = m;
-    const known = key === "required" || KNOWN_FILTER_COMMANDS.has(value.trim());
+    const [, name, k] = m;
+    const known = k === "required" || KNOWN_FILTER_COMMANDS.has(value);
     drivers.set(name!, (drivers.get(name!) ?? true) && known);
   }
+  if (lfsExtended) drivers.set("lfs", false);
   const out: string[] = [];
   for (const [name, known] of drivers) {
     if (known) continue;
@@ -149,6 +173,158 @@ async function git(args: string[], stdin?: string): Promise<Git> {
   // Every command here names its repository with -C first.
   const filters = args[0] === "-C" && args[1] ? await repoFilterOverrides(args[1]) : [];
   return run([exe, ...GIT_SAFETY, ...filters, ...args], stdin);
+}
+
+/**
+ * Settings for git commands that only READ, on top of GIT_SAFETY:
+ *   - protocol.allow=never (and GIT_NO_LAZY_FETCH): a partial clone missing
+ *     an object would otherwise fetch it from its promisor remote, through a
+ *     transport the repository configures (core.sshCommand) — running a
+ *     program and writing objects, from a read;
+ *   - diff.autoRefreshIndex=false: diff otherwise refreshes the index when a
+ *     file's stat changed, which takes the index lock even with
+ *     GIT_OPTIONAL_LOCKS=0, under an agent that may be staging at the time;
+ *   - no split index written (below).
+ */
+const READ_SAFETY = [
+  "-c", "protocol.allow=never", "-c", "diff.autoRefreshIndex=false",
+  // A split index: refreshing a private copy would otherwise write a new
+  // shared index into the REAL admin directory and expire old ones — one
+  // the agent's own index may still reference.
+  "-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never",
+];
+
+export interface GitReadResult { code: number; out: string; err: string; truncated: boolean }
+
+/**
+ * A read-only git command, with the same safety settings as every other
+ * (hooks, fsmonitor and repository filters off) plus READ_SAFETY.
+ * GIT_OPTIONAL_LOCKS=0 keeps it from taking optional locks.
+ *
+ * `maxBytes` bounds what is kept of stdout: past it the process is killed
+ * and `truncated` set, so a huge diff is never buffered whole. `indexFile`
+ * points git at a private copy of the index (see workingTreeChanges).
+ *
+ * The output is NOT trimmed: callers parse NUL-separated records and
+ * patches, where leading whitespace is data.
+ */
+export async function gitRead(args: string[], opts: { maxBytes?: number; indexFile?: string } = {}): Promise<GitReadResult> {
+  const exe = resolveExecutable("git");
+  if (!exe) return { code: -1, out: "", err: "git is not on PATH", truncated: false };
+  // The scan reads config from the SAME repository the command will use:
+  // the leading -C / --git-dir / --work-tree options go to it too.
+  const lead: string[] = [];
+  for (let i = 0; i + 1 < args.length && ["-C", "--git-dir", "--work-tree"].includes(args[i]!); i += 2) lead.push(args[i]!, args[i + 1]!);
+  const filters = lead.length > 0 ? await noFiltersEnv(exe, lead) : {};
+  if (filters === null) {
+    return { code: -1, out: "", err: "could not list the filter drivers git would run here, so nothing was read", truncated: false };
+  }
+  return capturedRun([exe, ...GIT_SAFETY, ...READ_SAFETY, ...args], {
+    ...filters,
+    ...gitEnv(),
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    // A list of allowed transports naming none: every transport is refused,
+    // whatever protocol.<name>.allow the repository sets — those override
+    // protocol.allow, but not this.
+    GIT_ALLOW_PROTOCOL: "cempala-none",
+    ...(opts.indexFile ? { GIT_INDEX_FILE: opts.indexFile } : {}),
+  }, { maxBytes: opts.maxBytes });
+}
+
+/**
+ * Environment that switches off EVERY filter driver configured anywhere —
+ * the user's own (global, system) included, git-lfs included — for a git
+ * command that only reads. A read needs no filter to be correct, and any
+ * driver can be steered by what an agent controls: a user's global driver
+ * that runs `./tools/normalize` from the checkout, git-lfs running the
+ * "extensions" its config names (under any driver name that uses its
+ * commands), or git-lfs simply writing a cleaned file into its object store.
+ * Without filters, a file changed under one can show as changed bytes, which
+ * a read can live with.
+ *
+ * Set through GIT_CONFIG_COUNT/KEY/VALUE rather than `-c`: `-c` splits at
+ * the first "=", so a driver whose name contains one would escape it. Null
+ * when the drivers could not be listed (the listing failed or was cut): the
+ * caller then runs nothing.
+ */
+async function noFiltersEnv(exe: string, lead: string[]): Promise<Record<string, string> | null> {
+  // LC_ALL=C: under a UTF-8 locale git's regex does not match a key whose
+  // name is not valid UTF-8, and such a driver would go unlisted. Read as
+  // bytes (latin1 keeps every byte as one character).
+  const r = await capturedRun(
+    [exe, ...GIT_SAFETY, ...lead, "config", "-z", "--includes", "--name-only", "--get-regexp", "^filter\\..+\\.(clean|smudge|process|required)$"],
+    { ...gitEnv(), LC_ALL: "C", LANG: "C" }, { maxBytes: 1024 * 1024, encoding: "latin1" });
+  // Exit status 1 is "no matching keys".
+  if (r.truncated || (r.code !== 0 && r.code !== 1)) return null;
+  const names = new Set<string>();
+  for (const key of r.out.split("\0")) {
+    const m = /^filter\.(.+)\.(?:clean|smudge|process|required)$/s.exec(key);
+    if (!m) continue;
+    // The name goes back to git through the environment, as UTF-8. A name
+    // that is not valid UTF-8 cannot be named there exactly, so its driver
+    // could not be switched off: refuse to read at all.
+    let name: string;
+    try { name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(m[1]!, "latin1")); } catch { return null; }
+    names.add(name);
+  }
+  const env: Record<string, string> = {};
+  let n = 0;
+  for (const name of names) {
+    for (const [k, v] of [["clean", ""], ["smudge", ""], ["process", ""], ["required", "false"]] as const) {
+      env[`GIT_CONFIG_KEY_${n}`] = `filter.${name}.${k}`;
+      env[`GIT_CONFIG_VALUE_${n}`] = v;
+      n++;
+    }
+  }
+  if (n > 0) env.GIT_CONFIG_COUNT = String(n);
+  return env;
+}
+
+/** Most of a command's stderr kept: enough to explain a failure. */
+const MAX_STDERR_BYTES = 64 * 1024;
+
+/**
+ * Run a command, keeping at most `maxBytes` of stdout (then stopping it,
+ * with `truncated` set) and MAX_STDERR_BYTES of stderr.
+ */
+async function capturedRun(cmd: string[], env: Record<string, string>, opts: { maxBytes?: number; encoding?: "utf-8" | "latin1" } = {}): Promise<GitReadResult> {
+  const proc = Bun.spawn({ cmd, env, stdout: "pipe", stderr: "pipe", timeout: 60_000, stdin: "ignore" });
+  const max = opts.maxBytes ?? Infinity;
+  const read = async (stream: ReadableStream<Uint8Array>, limit: number, onLimit: () => void) => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let cut = false;
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (cut) continue; // drain, keep nothing more
+      if (size + value.length > limit) {
+        chunks.push(value.subarray(0, limit - size));
+        size = limit;
+        cut = true;
+        onLimit();
+        continue;
+      }
+      chunks.push(value);
+      size += value.length;
+    }
+    const bytes = Buffer.concat(chunks);
+    // ignoreBOM: a leading U+FEFF is data (a file name can start with one).
+    return { text: opts.encoding === "latin1" ? bytes.toString("latin1") : new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes), cut };
+  };
+  const [out, err, code] = await Promise.all([
+    read(proc.stdout, max, () => proc.kill()),
+    read(proc.stderr, MAX_STDERR_BYTES, () => { /* keep the process: stderr is only diagnostics */ }),
+    proc.exited,
+  ]);
+  return { code: out.cut ? 0 : (code ?? -1), out: out.text, err: err.text.trim(), truncated: out.cut };
+}
+
+/** Whether `path` is still the very worktree recorded as `gitDir` (see sameWorktree). */
+export function isSameWorktree(path: string, gitDir: string | null | undefined): boolean {
+  return sameWorktree(path, gitDir);
 }
 
 /**
@@ -178,13 +354,34 @@ function sameWorktree(path: string, gitDir: string | null | undefined): boolean 
   if (!gitDir) return true; // a row older than the identity columns
   if (!existsSync(join(gitDir, OWNER_MARKER))) return false;
   try {
-    const dotGit = readFileSync(join(path, ".git"), "utf-8").trim();
+    // A regular file, and nothing else, read through one descriptor: a FIFO
+    // would block the read (and the whole server with it), a link could point
+    // anywhere, and a file swapped in between a check and a read by name
+    // would be neither. A `.git` file is one short line; a large one is not.
+    const dotGit = readSmallRegularFile(join(path, ".git"), 4096)?.trim();
+    if (dotGit === undefined) return false;
     if (!dotGit.startsWith("gitdir:")) return false;
     // Resolved against the file's own directory: with worktree.useRelativePaths
     // git writes this link relative, and resolving it against the server's
     // working directory would compare nonsense.
     return canonicalize(resolve(path, dotGit.slice("gitdir:".length).trim())) === canonicalize(gitDir);
   } catch { return false; }
+}
+
+/**
+ * A regular file's text, opened without following a final link and without
+ * waiting on a FIFO; undefined when it is anything else, or over `max` bytes.
+ */
+function readSmallRegularFile(path: string, max: number): string | undefined {
+  let fd: number;
+  try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)); } catch { return undefined; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > max) return undefined;
+    const buf = Buffer.alloc(st.size);
+    const n = readSync(fd, buf, 0, st.size, 0);
+    return buf.subarray(0, n).toString("utf-8");
+  } catch { return undefined; } finally { closeSync(fd); }
 }
 
 /** The file in a worktree's admin directory that says cempala made it. */
