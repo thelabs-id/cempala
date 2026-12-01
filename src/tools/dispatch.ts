@@ -43,7 +43,7 @@ import { spawnDetached, isAlive, makeOutputFile, argvTransportProblem, processSt
 import type { Result } from "./send-message.ts";
 import { ensureAgent } from "./send-message.ts";
 import { MAX_DELIVERY_DEPTH, deliveryDepth, childDepthEnv } from "./delivery-depth.ts";
-import { sessionLiveRun, sessionLiveMessage, sessionSnapshot } from "./session-liveness.ts";
+import { holdRun, sessionLiveRun, sessionLiveMessage, sessionSnapshot } from "./session-liveness.ts";
 import { requestKeyProblem, findByRequestKey, keyMismatch, isRequestKeyCollision, isActiveSessionCollision, requestFingerprint, keyedWorktree } from "./request-key.ts";
 import { commonGitDir, createWorktree, discardWorktree, isOwnWorktree, repoRoot, worktreeRemovalClaimed, type Worktree } from "./worktree.ts";
 import { dirname, join } from "node:path";
@@ -1208,8 +1208,11 @@ async function runTaskRow(
     if (via !== "dispatch") throw err;
     const msg = err instanceof Error ? err.message : String(err);
     const why = `could not prepare the output capture in ${outDir}: ${msg}`;
+    // agent_session_id cleared too: no agent ran, so this row used no
+    // session, and it must not be a way to resume one. An older cempala
+    // continuing it would read the cleared enforcement as "not read-only".
     const settled = db.run(
-      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ? WHERE id = ? AND status = 'pending'`,
+      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ?, agent_session_id = NULL WHERE id = ? AND status = 'pending'`,
       [why, -1, Date.now(), id],
     );
     // Either way the agent never started, so the answer is the same error
@@ -1293,7 +1296,9 @@ async function runTaskRow(
       // there is none. `started_at` stays — it records that this call
       // attempted the launch, which is how create_task tells a failed
       // delivery from one settled elsewhere.
-      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ?
+      // agent_session_id cleared: no agent ran, so no session was used (see
+      // the capture failure above).
+      `UPDATE tasks SET status = 'failed', result = ?, exit_code = ?, completed_at = ?, agent_session_id = NULL
         WHERE id = ? AND status = 'running'`,
       [`spawn failed: ${msg}`, -1, Date.now(), id],
     );
@@ -1304,6 +1309,9 @@ async function runTaskRow(
     void failed;
     return readSettledRow(db, id, null);
   }
+  // Until its start token is recorded, this handle is the session's
+  // evidence that the run is live (session-liveness.ts).
+  holdRun(id, handle.pid, handle.running, handle.exited);
   // Guarded on `running`: if this launch stalled long enough for another
   // server to judge the pid-less row dead and settle it, the row is no
   // longer ours to run — stop the agent we just started rather than let it

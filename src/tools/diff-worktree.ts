@@ -316,6 +316,9 @@ export async function workingTreeChanges(
       }
     }
     const g: G = (args, max) => gitRead(["-C", dir, ...pin, ...args], { maxBytes: max, indexFile });
+    const linkSeen = new Set<string>();
+    const unhidden = await unhideFlaggedEntries(g, dir, linkSeen);
+    if (!unhidden.ok) return unhidden;
     // Exit status 1 just means some files differ; anything else is a failure.
     const refreshed = await g(["update-index", "-q", "--refresh", "--ignore-submodules"]);
     if (refreshed.code !== 0 && refreshed.code !== 1) return gitFailed("refresh the index copy", refreshed.err);
@@ -324,13 +327,13 @@ export async function workingTreeChanges(
     // simplify merges away.
     const prefix = await g(["rev-parse", "--show-prefix"]);
     if (prefix.code !== 0) return gitFailed("locate the directory in its repository", prefix.err);
-    return await changesWith(g, dir, base, withPatch, patchCap, prefix.out.trim() === "");
+    return await changesWith(g, dir, base, withPatch, patchCap, prefix.out.trim() === "", linkSeen);
   } finally {
     try { rmSync(tmp, { recursive: true, force: true }); } catch { /* temp */ }
   }
 }
 
-async function changesWith(g: G, dir: string, base: string, withPatch: boolean, patchCap: number, atTop: boolean): Promise<Result<WorkingTreeChanges>> {
+async function changesWith(g: G, dir: string, base: string, withPatch: boolean, patchCap: number, atTop: boolean, linkSeen: Set<string>): Promise<Result<WorkingTreeChanges>> {
   const head = await g(["rev-parse", "--verify", "--quiet", "HEAD"]);
   const headSha = head.code === 0 ? head.out.trim() : null;
 
@@ -353,6 +356,9 @@ async function changesWith(g: G, dir: string, base: string, withPatch: boolean, 
   const others = await g(["ls-files", "--others", "--exclude-standard", "-z", "--", "."], LIST_BYTES);
   if (others.code !== 0) return gitFailed("list untracked files", others.err);
   const untracked = records(others);
+  // Untracked names from beyond a junction are another folder's (see linkAbove).
+  const untrackedLink = linkAbove(dir, untracked, linkSeen);
+  if (untrackedLink) return linkRefusal(untrackedLink);
   const untrackedFiles = untracked.map((p): ChangedFile => ({ path: p, status: "untracked", additions: null, deletions: null, binary: false, uncommitted: true }));
   const files: ChangedFile[] = [...tracked.files, ...untrackedFiles];
 
@@ -407,6 +413,13 @@ function untrackedPatch(dir: string, rel: string): { text: string; lines: number
   const note = (why: string) => ({ text: `# untracked ${quotePath(rel)}: ${why}, not shown\n`, lines: null, binary: false, skipped: true });
   if (rel.includes("�")) return note("a file name that is not valid UTF-8");
   const abs = resolve(dir, rel);
+  // Windows has neither O_NOFOLLOW nor O_NONBLOCK, so the open below would
+  // follow a link before any check: a link to \\host\share makes the server
+  // connect out (sending the user's credentials) even though the contents are
+  // refused afterwards. Refuse anything but a regular file before opening.
+  try {
+    if (!lstatSync(abs).isFile()) return note("a link, or not a regular file");
+  } catch { return note("a link, or not readable"); }
   let fd: number;
   try {
     // O_NONBLOCK: opening a FIFO must not wait for a writer.
@@ -415,6 +428,9 @@ function untrackedPatch(dir: string, rel: string): { text: string; lines: number
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return note("not a regular file");
+    // A hard link is the same inode as its other names, so the identity
+    // check below passes, but its contents may be a file anywhere else.
+    if (st.nlink > 1) return note("a hard link");
     let parent: string;
     let here: ReturnType<typeof lstatSync>;
     let root: string;
@@ -517,6 +533,103 @@ function records(r: { out: string }): string[] {
 }
 
 type G = (args: string[], max?: number) => ReturnType<typeof gitRead>;
+
+/** The full index listing can be far longer than a list of changes. */
+const INDEX_LIST_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Windows only: the first directory above any of `paths` (relative to
+ * `dir`, "/"-separated) that is a link or junction, or null. Git for
+ * Windows treats a directory junction as an ordinary directory, so a
+ * tracked file "under" one is read from wherever it points (measured: a
+ * junction to another folder put that folder's file into the patch), and
+ * making a junction needs no privilege. POSIX git never reads beyond a
+ * symbolic link, so there is nothing to check there.
+ */
+function linkAbove(dir: string, paths: string[], seen: Set<string>): string | null {
+  if (process.platform !== "win32") return null;
+  for (const p of paths) {
+    const parts = p.split("/");
+    let acc = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i]!;
+      if (seen.has(acc)) continue;
+      seen.add(acc);
+      let st: ReturnType<typeof lstatSync>;
+      try { st = lstatSync(join(dir, acc)); } catch { break; } // gone: its files read as deleted
+      if (st.isSymbolicLink()) return acc;
+    }
+  }
+  return null;
+}
+
+function linkRefusal(path: string): GitFail {
+  return {
+    ok: false,
+    error: `${path} in the directory read is a link or junction; git on Windows would read through it to files outside, so nothing was read`,
+    code: "link_in_worktree",
+  };
+}
+
+/**
+ * Clear assume-unchanged and skip-worktree in the PRIVATE index copy. Git
+ * trusts those flags and never looks at the file, so one `git update-index
+ * --assume-unchanged` by the agent (or a repository shipped that way) hid an
+ * edit from every comparison here, and so from `review`. Removal already
+ * refuses such a worktree; this makes the diff see what removal would lose.
+ *
+ * In a sparse checkout (core.sparseCheckout), a skip-worktree file that is
+ * absent from disk is how the checkout looks, not an edit: it keeps its
+ * flag, since clearing it would report the file as deleted. The flags change only the bit, never the recorded object,
+ * so nothing is staged, and the agent's own index is never touched.
+ */
+async function unhideFlaggedEntries(g: G, dir: string, linkSeen: Set<string>): Promise<{ ok: true } | GitFail> {
+  const listed = await g(["ls-files", "-v", "-z", "--", "."], INDEX_LIST_BYTES);
+  if (listed.code !== 0) return gitFailed("list the index's flags", listed.err);
+  if (listed.truncated) return { ok: false, error: "the index is too large to check for hidden entries, so nothing was read", code: "git_failed" };
+  const entries = records(listed).map((rec) => ({ tag: rec[0]!, path: rec.slice(2) }));
+  // Junctions first (Windows), before any tracked path is probed below or
+  // the index copy is refreshed: either would look through one.
+  const trackedLink = linkAbove(dir, entries.map((e) => e.path), linkSeen);
+  if (trackedLink) return linkRefusal(trackedLink);
+  // Only in a sparse checkout is a missing skip-worktree file expected. In
+  // an ordinary one, flagging a file and then deleting it would otherwise
+  // hide the deletion.
+  const sparseCfg = await g(["config", "--bool", "core.sparseCheckout"]);
+  const sparse = sparseCfg.code === 0 && sparseCfg.out.trim() === "true";
+  const assumed: string[] = [];
+  const skipped: string[] = [];
+  for (const { tag, path } of entries) {
+    // "<tag> <path>": a lower-case tag is assume-unchanged, S/s skip-worktree.
+    const skipWorktree = tag === "S" || tag === "s";
+    if (skipWorktree && sparse) {
+      try { lstatSync(join(dir, path)); } catch { continue; } // sparse: not checked out
+    }
+    if (tag !== tag.toUpperCase()) assumed.push(path);
+    if (skipWorktree) skipped.push(path);
+  }
+  // One flag per call: given both, git applies only one of them (measured,
+  // git 2.47 — the skip-worktree bit stayed set).
+  // Batched by length, not count: a Windows command line holds about 32K
+  // characters, and long paths fill it well before 200 of them.
+  for (const [flag, paths] of [["--no-assume-unchanged", assumed], ["--no-skip-worktree", skipped]] as const) {
+    let batch: string[] = [];
+    let chars = 0;
+    for (let i = 0; i <= paths.length; i++) {
+      const p = paths[i];
+      if (p === undefined || (batch.length > 0 && chars + p.length + 3 > 8_000)) {
+        if (batch.length > 0) {
+          const r = await g(["update-index", flag, "--", ...batch]);
+          if (r.code !== 0) return gitFailed("clear hidden-entry flags in the index copy", r.err);
+        }
+        batch = [];
+        chars = 0;
+      }
+      if (p !== undefined) { batch.push(p); chars += p.length + 3; }
+    }
+  }
+  return { ok: true };
+}
 
 /** The files `git diff <range>` reports, with status and line counts. */
 async function changedFiles(g: G, range: string[]): Promise<{ ok: true; files: ChangedFile[]; truncated: boolean } | GitFail> {

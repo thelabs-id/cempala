@@ -273,6 +273,19 @@ UPDATE tasks
    AND (result LIKE 'spawn failed: %'
         OR result LIKE 'cancelled — output that arrived after the cancel request: spawn failed: %');
 
+-- A launch that failed ran no agent, so it used no session. A continuation
+-- row carries its session id from the moment it is recorded, and with the
+-- enforcement cleared above, an OLDER cempala continuing such a row read it
+-- as "not read-only" and resumed the session able to write. Its session id
+-- is cleared instead: the row cannot be resumed, by any build (the session
+-- itself still can, through the run before it). Idempotent.
+UPDATE tasks
+   SET agent_session_id = NULL
+ WHERE status = 'failed' AND pid IS NULL AND exit_code = -1 AND agent_session_id IS NOT NULL
+   AND (result LIKE 'spawn failed: %'
+        OR result LIKE 'could not prepare the output capture in %'
+        OR result LIKE 'cancelled — output that arrived after the cancel request: spawn failed: %');
+
 CREATE TRIGGER IF NOT EXISTS tasks_cancel_request_wins
 AFTER UPDATE OF status ON tasks
 WHEN OLD.status = 'running'

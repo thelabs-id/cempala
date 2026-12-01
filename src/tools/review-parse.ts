@@ -62,7 +62,10 @@ export function reviewFromResult(text: string | null, prompt: string | null = nu
  */
 function markedJson(text: string, nonce: string): string | null {
   const lines = text.trimEnd().split(/\r?\n/);
-  const last = lines.length - 1;
+  // A fence around the whole block (markers included) closes after the end
+  // marker: skip closing fence lines, and blank lines between them.
+  let last = lines.length - 1;
+  while (last >= 0 && (/^\s*(```|~~~)\s*$/.test(lines[last]!) || lines[last]!.trim() === "")) last--;
   if (last < 0 || lines[last]!.trim() !== reviewEnd(nonce)) return null;
   let start = -1;
   for (let i = last - 1; i >= 0; i--) if (lines[i]!.trim() === reviewBegin(nonce)) { start = i; break; }

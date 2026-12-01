@@ -6,10 +6,10 @@
 // worktree is gone.
 
 import { describe, test, expect } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withEnv } from "./_helpers.ts";
+import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { dispatch } from "../../src/tools/dispatch.ts";
 import { removeTaskWorktree } from "../../src/tools/remove-worktree.ts";
@@ -93,6 +93,81 @@ describe.skipIf(!HAS_GIT)("diff_worktree", () => {
     } finally { cleanup(); }
   }));
 
+  test("edits hidden by assume-unchanged or skip-worktree are still shown; the agent's index is untouched; only a sparse checkout's missing file is not 'deleted'", withEnv(async (env) => {
+    const { cfg, repo, cleanup } = setup(env.cfg);
+    try {
+      const { id, wt } = await runInWorktree(env, cfg, repo);
+      // An edit the agent hides with one update-index each.
+      writeFileSync(join(wt, "src", "app.txt"), "hidden edit\n");
+      git(wt, "update-index", "--assume-unchanged", "src/app.txt");
+      writeFileSync(join(wt, "old-name.txt"), "also hidden\n");
+      git(wt, "update-index", "--skip-worktree", "old-name.txt");
+      // Flagged skip-worktree, then deleted: in an ordinary checkout that
+      // is a deletion, and it is shown.
+      git(wt, "update-index", "--skip-worktree", "gone.txt");
+      rmSync(join(wt, "gone.txt"));
+      expect(git(wt, "status", "--porcelain")).toBe("");
+
+      const r = await diffWorktree(env.db, { task_id: id, include_patch: true });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      const by = Object.fromEntries(r.data.files.map((f) => [f.path, f]));
+      expect(by["src/app.txt"]).toMatchObject({ status: "modified", uncommitted: true });
+      expect(by["old-name.txt"]).toMatchObject({ status: "modified", uncommitted: true });
+      expect(by["gone.txt"]).toMatchObject({ status: "deleted", uncommitted: true });
+      expect(r.data.patch).toContain("+hidden edit");
+      expect(r.data.patch).toContain("+also hidden");
+      // Only the private copy was changed: the flags are still set.
+      const flags = git(wt, "ls-files", "-v", "src/app.txt", "old-name.txt", "gone.txt").split("\n");
+      expect(flags).toEqual(["h src/app.txt", "S gone.txt", "S old-name.txt"].sort((a, b) => a.slice(2).localeCompare(b.slice(2))));
+
+      // In a sparse checkout the same missing file is just not checked out.
+      git(wt, "config", "core.sparseCheckout", "true");
+      const sparse = await diffWorktree(env.db, { task_id: id });
+      if (!sparse.ok) throw new Error(JSON.stringify(sparse));
+      expect(sparse.data.files.some((f) => f.path === "gone.txt")).toBe(false);
+      expect(sparse.data.files.some((f) => f.path === "old-name.txt")).toBe(true);
+    } finally { cleanup(); }
+  }));
+
+  test.skipIf(process.platform !== "win32")("Windows: nothing is read through a directory junction, tracked or untracked", withEnv(async (env) => {
+    const { cfg, repo, dir, cleanup } = setup(env.cfg);
+    try {
+      const { id, wt } = await runInWorktree(env, cfg, repo);
+      const outside = join(dir, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "app.txt"), "TOPSECRET\n");
+      // A tracked directory swapped for a junction (no privilege needed).
+      rmSync(join(wt, "src"), { recursive: true, force: true });
+      symlinkSync(outside, join(wt, "src"), "junction");
+      const tracked = await diffWorktree(env.db, { task_id: id, include_patch: true });
+      expect(!tracked.ok && tracked.code).toBe("link_in_worktree");
+      expect(JSON.stringify(tracked)).not.toContain("TOPSECRET");
+      // An untracked junction: its target's file names are not listed.
+      rmSync(join(wt, "src"), { recursive: true, force: true });
+      git(wt, "checkout", "--", "src");
+      symlinkSync(outside, join(wt, "elsewhere"), "junction");
+      const untracked = await diffWorktree(env.db, { task_id: id, include_patch: true });
+      expect(!untracked.ok && untracked.code).toBe("link_in_worktree");
+      expect(JSON.stringify(untracked)).not.toContain("TOPSECRET");
+      rmSync(join(wt, "elsewhere"), { recursive: true, force: true });
+    } finally { cleanup(); }
+  }));
+
+  test("an untracked hard link is listed but its contents are not read", withEnv(async (env) => {
+    const { cfg, repo, dir, cleanup } = setup(env.cfg);
+    try {
+      const { id, wt } = await runInWorktree(env, cfg, repo);
+      const secret = join(dir, "secret.txt");
+      writeFileSync(secret, "TOPSECRET\n");
+      linkSync(secret, join(wt, "hl.txt"));
+      const r = await diffWorktree(env.db, { task_id: id, include_patch: true });
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.data.files.some((f) => f.path === "hl.txt" && f.status === "untracked")).toBe(true);
+      expect(r.data.patch).not.toContain("TOPSECRET");
+      expect(r.data.patch).toContain("hl.txt: a hard link, not shown");
+    } finally { cleanup(); }
+  }));
+
   test("no patch unless asked; the patch is capped and says so", withEnv(async (env) => {
     const { cfg, repo, cleanup } = setup(env.cfg);
     try {
@@ -140,7 +215,7 @@ describe.skipIf(!HAS_GIT)("diff_worktree", () => {
     } finally { cleanup(); }
   }));
 
-  test("a worktree replaced by a link is not read; the branch is", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a worktree replaced by a link is not read; the branch is", withEnv(async (env) => {
     const { cfg, repo, dir, cleanup } = setup(env.cfg);
     try {
       const { id, wt } = await runInWorktree(env, cfg, repo);
@@ -271,7 +346,7 @@ describe.skipIf(!HAS_GIT || process.platform === "win32")("diff_worktree against
     } finally { cleanup(); }
   }));
 
-  test("untracked links and FIFOs are never read through; a file named '-' is read as a file", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("untracked links and FIFOs are never read through; a file named '-' is read as a file", withEnv(async (env) => {
     const { cfg, repo, dir, cleanup } = setup(env.cfg);
     try {
       const { id, wt } = await runInWorktree(env, cfg, repo);
@@ -304,7 +379,7 @@ describe.skipIf(!HAS_GIT || process.platform === "win32")("diff_worktree against
     } finally { cleanup(); }
   }));
 
-  test("the branch fallback reads exactly the branch, in the same repository", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("the branch fallback reads exactly the branch, in the same repository", withEnv(async (env) => {
     const { cfg, repo, dir, cleanup } = setup(env.cfg);
     try {
       const { id, wt, branch } = await runInWorktree(env, cfg, repo);

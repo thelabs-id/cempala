@@ -377,6 +377,9 @@ function sameWorktree(path: string, gitDir: string | null | undefined): boolean 
  * waiting on a FIFO; undefined when it is anything else, or over `max` bytes.
  */
 function readSmallRegularFile(path: string, max: number): string | undefined {
+  // Windows has no O_NOFOLLOW: check before the open, which would otherwise
+  // follow a link (to a UNC path, say) before the file type is known.
+  try { if (!lstatSync(path).isFile()) return undefined; } catch { return undefined; }
   let fd: number;
   try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)); } catch { return undefined; }
   try {

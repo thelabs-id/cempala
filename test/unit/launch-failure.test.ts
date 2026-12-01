@@ -152,6 +152,24 @@ describe("a launch that throws claims no enforcement", () => {
     } finally { reopened.close(); }
   }));
 
+  test("upgrading clears the session id of a failed launch, so an older build cannot resume the session through it", withEnv(async (env) => {
+    const add = (id: string, result: string, pid: number | null, session: string) => env.db.run(
+      `INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, started_at, completed_at, result, exit_code, pid, agent_session_id, read_only_enforcement)
+       VALUES (?, 'x', 'codex', '/w', 'failed', 'dispatch', 1, 1, 2, ?, -1, ?, ?, 'tools_only')`, [id, result, pid, session]);
+    add("spawn-failed", "spawn failed: ENOENT", null, "S-old-1");
+    add("capture-failed", "could not prepare the output capture in /x: EACCES", null, "S-old-2");
+    add("ran", "spawn failed: looks similar, but a pid was published", 4242, "S-old-3");
+    const reopened = openDatabase(env.cfg.server.db_path);
+    try {
+      const session = (id: string) => reopened.get<{ s: string | null }>(`SELECT agent_session_id AS s FROM tasks WHERE id = ?`, [id])?.s;
+      expect(session("spawn-failed")).toBeNull();
+      expect(session("capture-failed")).toBeNull();
+      expect(session("ran")).toBe("S-old-3");
+      // What an older build reads to judge read-only no longer leads anywhere:
+      // with no session id and no capture, it answers not_resumable.
+    } finally { reopened.close(); }
+  }));
+
   test("a continuation whose launch failed keeps its session's read-only limit", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
     try {

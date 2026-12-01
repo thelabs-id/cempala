@@ -13,7 +13,7 @@
 // process has died is check_task's job (and the reaper's), and repeating it
 // here for every row on a page would make a listing do writes.
 
-import { storedUsage, type TaskUsage } from "./usage.ts";
+import { publicUsage, storedUsage, type TaskUsage } from "./usage.ts";
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
 import { MAX_DESCRIPTION_CHARS } from "./inbox.ts";
@@ -129,7 +129,7 @@ export function listTasks(db: DB, input: ListTasksInput): Result<ListTasksOutput
 
   const tasks = page.map((r): ListedTask => {
     const clipped = r.description.length > MAX_DESCRIPTION_CHARS;
-    return { ...r, description: clipped ? r.description.slice(0, MAX_DESCRIPTION_CHARS) : r.description, truncated: clipped, usage: storedUsage(r.usage) };
+    return { ...r, description: clipped ? r.description.slice(0, MAX_DESCRIPTION_CHARS) : r.description, truncated: clipped, usage: publicUsage(storedUsage(r.usage)) };
   });
   const last = page[page.length - 1];
   return {
