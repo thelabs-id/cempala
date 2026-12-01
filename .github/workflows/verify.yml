@@ -60,7 +60,7 @@ jobs:
       - name: Typecheck
         run: bunx tsc --noEmit
       - name: Unit tests
-        run: bun test
+        run: bun test --timeout 30000
         # AC-12 needs a real symlink. On Windows that requires Developer Mode
         # or elevation; the test skips loudly rather than passing silently.
 

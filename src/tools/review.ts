@@ -43,7 +43,7 @@ import { reviewBegin, reviewEnd, reviewFromResult, type ParsedReview } from "./r
 
 export type { ParsedReview, ReviewFinding, Severity } from "./review-parse.ts";
 export { parseReview } from "./review-parse.ts";
-import { gitRead, isSameWorktree, worktreeRemovalClaimed } from "./worktree.ts";
+import { gitRead, isSameWorktree, worktreeLiveProcess, worktreeRemovalClaimed } from "./worktree.ts";
 
 export interface ReviewInput {
   target_agent: AgentId;
@@ -175,6 +175,22 @@ async function fromTask(db: DB, cfg: AppConfig, taskId: string): Promise<Result<
   if (!row) return { ok: false, error: `task ${taskId} not found`, code: "not_found" };
   if (["pending", "claimed", "running"].includes(row.status)) {
     return { ok: false, error: `task ${taskId} is still ${row.status}; review it once it has finished`, code: "invalid_state" };
+  }
+  // The task may be finished while another run still works in its worktree:
+  // a continue_task of it, say. The change would then be read half-made, and
+  // the reviewer would read files that differ from the patch it was given.
+  if (row.worktree_path) {
+    // A run that is recorded but not yet launched has no pid to find: its row.
+    const queued = db.get<{ id: string; status: string }>(
+      `SELECT id, status FROM tasks WHERE id != ? AND status IN ('pending', 'claimed', 'running') AND (worktree_path = ? OR cwd = ?) LIMIT 1`,
+      [taskId, row.worktree_path, row.worktree_path]);
+    if (queued != null) {
+      return { ok: false, error: `task ${queued.id} is ${queued.status} in the worktree of task ${taskId}; review once it has finished`, code: "invalid_state" };
+    }
+    const busy = await worktreeLiveProcess(db, row.worktree_path);
+    if (busy?.certain) {
+      return { ok: false, error: `task ${busy.id} is still running in the worktree of task ${taskId} (pid ${busy.pid}); review once it has finished`, code: "invalid_state" };
+    }
   }
   // The worktree's repository may have been denylisted, or its approval
   // withdrawn, since the task ran: judged again now, before anything is read.

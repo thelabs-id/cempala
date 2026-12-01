@@ -5,9 +5,9 @@
 // exited but the row wasn't updated (edge case — e.g. server restarted),
 // reconcile from `output_file` and update the row.
 
-import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, readSync, statSync } from "node:fs";
 import type { DB } from "../db/client.ts";
-import { parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
+import { openCapture, parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_BYTES } from "./agent-output.ts";
 import { assessTask } from "./task-liveness.ts";
 import type { Result } from "./send-message.ts";
 import { reviewFromResult, type ParsedReview } from "./review-parse.ts";
@@ -275,7 +275,7 @@ function outputTail(outputFile: string | null, lines: number): OutputTail | null
 function tailOf(file: string, lines: number): { text: string; cut: boolean } {
   let fd: number | null = null;
   try {
-    fd = openSync(file, "r");
+    fd = openCapture(file);
     const size = fstatSync(fd).size;
     const len = Math.min(size, TAIL_READ_BYTES);
     const buf = Buffer.alloc(len);

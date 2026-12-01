@@ -58,6 +58,25 @@ interface RunRow {
 }
 
 /**
+ * Runs this server launched and still holds a handle to. The start token
+ * that identifies a run is recorded in the background after launch (on
+ * Windows it costs a PowerShell start, seconds on a loaded machine), and a
+ * row can be settled from its final event before it lands. In that window
+ * the token check alone found nothing and let a continuation run beside the
+ * live agent. A handle this server holds, while it reports the child
+ * running, is certain evidence of its own. A run launched by another server
+ * in that same window is still unknown here: the residual case.
+ */
+const held = new Map<string, { pid: number; running: () => boolean }>();
+
+/** Record a launched run until its child exits. */
+export function holdRun(taskId: string, pid: number, running: () => boolean, exited: Promise<unknown>): void {
+  held.set(taskId, { pid, running });
+  const release = () => { if (held.get(taskId)?.pid === pid) held.delete(taskId); };
+  exited.then(release, release);
+}
+
+/**
  * Every row of the session (and the parent, by id, for one recorded before
  * its session id was), with exactly the fields the answer depends on.
  */
@@ -86,6 +105,8 @@ export async function sessionLiveRun(
   const rows = sessionRows(db, sessionId, parentId);
   const snapshot = JSON.stringify(rows);
   for (const r of rows) {
+    const h = held.get(r.id);
+    if (h && r.pid === h.pid && h.running()) return { live: { id: r.id, pid: h.pid }, snapshot };
     for (const [pid, token] of [[r.agentPid, r.agentToken], [r.pid, r.token]] as const) {
       if (pid !== null && token && await sameProcess(pid, token)) return { live: { id: r.id, pid }, snapshot };
     }

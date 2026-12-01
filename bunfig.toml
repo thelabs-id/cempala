@@ -1,3 +1,0 @@
-[test]
-# Sets the default per-test timeout; see the file for why.
-preload = ["./test/setup.ts"]

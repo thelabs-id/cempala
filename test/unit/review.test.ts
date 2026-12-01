@@ -8,13 +8,13 @@ import { describe, test, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withEnv } from "./_helpers.ts";
+import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { dispatch } from "../../src/tools/dispatch.ts";
 import { review, parseReview } from "../../src/tools/review.ts";
 import { reviewNonce } from "../../src/tools/review-parse.ts";
 import { checkTask } from "../../src/tools/check-task.ts";
-import { resolveExecutable } from "../../src/platform/spawn.ts";
+import { processStartTime, resolveExecutable } from "../../src/platform/spawn.ts";
 import { canonicalize } from "../../src/security/paths.ts";
 
 const HAS_GIT = resolveExecutable("git") !== null;
@@ -169,6 +169,30 @@ describe.skipIf(!HAS_GIT)("review", () => {
       // form (RUNNER~1) on one side and long, case-folded on the other.
       expect(canonicalize(call.cwd)).toBe(canonicalize(wt));
 
+      // Finished itself, but another run (a continuation, say) is still
+      // working in its worktree: the change is not done yet either.
+      const other = Bun.spawn({ cmd: [process.execPath, "-e", "await Bun.sleep(30000)"], stdout: "ignore", stderr: "ignore" });
+      try {
+        const started = await processStartTime(other.pid);
+        if (!started) throw new Error("could not read the start time");
+        env.db.run(
+          `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, pid, pid_start_token, worktree_path)
+           SELECT 'cont-1', 'continuation', created_by, assigned_to, ?, 'completed', 'dispatch', ?, ?, ?, ? FROM tasks WHERE id = ?`,
+          [wt, Date.now(), other.pid, started.token, wt, w.data.task_id]);
+        const inUse = await review(env.db, cfg, { target_agent: "codex", task_id: w.data.task_id });
+        expect(!inUse.ok && inUse.code).toBe("invalid_state");
+        expect(!inUse.ok && inUse.error).toContain("cont-1");
+      } finally { other.kill(); await other.exited; env.db.run(`DELETE FROM tasks WHERE id = 'cont-1'`); }
+
+      // One recorded but not launched yet (no pid) counts too.
+      env.db.run(
+        `INSERT INTO tasks(id, description, created_by, assigned_to, cwd, status, via, created_at, worktree_path)
+         SELECT 'cont-2', 'continuation', created_by, assigned_to, ?, 'running', 'dispatch', ?, ? FROM tasks WHERE id = ?`,
+        [wt, Date.now(), wt, w.data.task_id]);
+      const launching = await review(env.db, cfg, { target_agent: "codex", task_id: w.data.task_id });
+      expect(!launching.ok && launching.error).toContain("cont-2");
+      env.db.run(`DELETE FROM tasks WHERE id = 'cont-2'`);
+
       env.db.run(`UPDATE tasks SET status = 'running' WHERE id = ?`, [w.data.task_id]);
       const busy = await review(env.db, cfg, { target_agent: "codex", task_id: w.data.task_id });
       expect(!busy.ok && busy.code).toBe("invalid_state");
@@ -277,7 +301,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(other, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("a repository whose own object store is a link outside the boundary is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a repository whose own object store is a link outside the boundary is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const away = mkdtempSync(join(tmpdir(), "cempala-review-objects-"));
     try {
@@ -294,7 +318,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(away, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("a link below the object store (objects/pack) pointing outside is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a link below the object store (objects/pack) pointing outside is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const away = mkdtempSync(join(tmpdir(), "cempala-review-pack-"));
     try {
@@ -308,7 +332,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(away, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("a link inside a linked pack folder, pointing outside, is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a link inside a linked pack folder, pointing outside, is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const outside = mkdtempSync(join(tmpdir(), "cempala-review-far-"));
     try {
@@ -326,7 +350,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(outside, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("an object store link into the work tree under review is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("an object store link into the work tree under review is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     try {
       // The pack cache lives in the checkout, where an agent could swap it mid-read.
@@ -340,7 +364,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { cleanup(); }
   }));
 
-  test("a link in the work tree on the way to an approved cache is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a link in the work tree on the way to an approved cache is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     try {
       // objects/pack -> <checkout>/hop -> <home>/cache: the end is outside the
@@ -357,7 +381,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { cleanup(); }
   }));
 
-  test("a checkout link that a '..' would erase lexically is still a hop", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a checkout link that a '..' would erase lexically is still a hop", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     try {
       // <home>/elsewhere/objects: an approved store outside the checkout.
@@ -375,7 +399,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { cleanup(); }
   }));
 
-  test.skipIf(process.platform === "win32")("a backslash in a POSIX name is part of the name, not a separator", withEnv(async (env) => {
+  test.skipIf(process.platform === "win32" || !CAN_SYMLINK)("a backslash in a POSIX name is part of the name, not a separator", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const outside = mkdtempSync(join(tmpdir(), "cempala-review-bs-"));
     try {
@@ -408,7 +432,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { cleanup(); }
   }));
 
-  test("a pack folder that is the checkout root itself is refused", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a pack folder that is the checkout root itself is refused", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     try {
       const pack = join(repo, ".git", "objects", "pack");
@@ -435,7 +459,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { cleanup(); }
   }));
 
-  test("an alternates entry is read as written: a trailing space is part of the name", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("an alternates entry is read as written: a trailing space is part of the name", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const outside = mkdtempSync(join(tmpdir(), "cempala-review-sp-"));
     try {
@@ -451,7 +475,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(outside, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("a link whose name is not valid UTF-8 is not skipped (where the file system allows such names)", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a link whose name is not valid UTF-8 is not skipped (where the file system allows such names)", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     const outside = mkdtempSync(join(tmpdir(), "cempala-review-nu-"));
     try {
@@ -471,7 +495,7 @@ describe.skipIf(!HAS_GIT)("review: what may be read, and where it runs", () => {
     } finally { rmSync(outside, { recursive: true, force: true }); cleanup(); }
   }));
 
-  test("a second route to a store already checked is judged too", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("a second route to a store already checked is judged too", withEnv(async (env) => {
     const { cfg, repo, calls, cleanup } = setup(env.cfg);
     try {
       const home = join(repo, "..");
@@ -542,6 +566,12 @@ describe("parseReview with answer markers", () => {
     const f = parseReview(`x\nBEGIN-REVIEW-${N}\n\`\`\`json\n{"verdict":"approved","findings":[]}\n\`\`\`\nEND-REVIEW-${N}`, N);
     if ("error" in f) throw new Error(f.error);
     expect(f.review.verdict).toBe("approved");
+    // So is a fence around the whole block, markers included.
+    const w = parseReview(`x\n\`\`\`\n${answer("not_approved")}\n\`\`\`\n`, N);
+    if ("error" in w) throw new Error(w.error);
+    expect(w.review.verdict).toBe("not_approved");
+    // Prose after a closing fence still means the answer did not end the reply.
+    expect("error" in parseReview(`\`\`\`\n${answer("approved")}\n\`\`\`\nmore prose`, N)).toBe(true);
   });
 
   test("an approval quoted in a list, a fence or under other markers is not an answer", () => {

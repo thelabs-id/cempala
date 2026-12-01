@@ -51,7 +51,9 @@ step_typecheck() { bun run typecheck 2>&1 | tail -3; }
 step_unit() {
   local log rc
   log=$(mktemp)
-  bun test test/unit >"$log" 2>&1; rc=$?
+  # The 30s per-test timeout must be a flag: in Bun 1.3, setDefaultTimeout
+  # from a preload reaches only the first test file (measured).
+  bun test test/unit --timeout 30000 >"$log" 2>&1; rc=$?
   grep -E '^\(fail\)|^ +[0-9]+ (pass|fail|skip)' "$log"
   return $rc
 }

@@ -4,7 +4,7 @@
 // (or, if --init hasn't been run, falls back to running via Bun) and
 // speaks the JSON-RPC protocol to it over stdio. Verifies:
 //   - initialize handshake
-//   - tools/list returns the 8 expected tools
+//   - tools/list returns the 14 expected tools
 //   - tools/call for send_message works
 //   - tools/call for approve_path rejects a denylisted path
 //
@@ -146,7 +146,7 @@ describe("MCP server (end-to-end via stdio)", () => {
     } finally { s.close(); }
   });
 
-  test("tools/list returns 8 tools (FR-1..FR-7a + dispatch)", async () => {
+  test("tools/list returns all 14 tools", async () => {
     const s = await startServer();
     try {
       // initialize

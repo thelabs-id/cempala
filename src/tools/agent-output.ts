@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 // src/tools/agent-output.ts
 //
 // The single parser for a spawned agent's captured stdout. `dispatch` (both
@@ -251,11 +251,31 @@ export const RESULT_INLINE_LIMIT_CHARS = 256 * 1024;
  * unreadable files read as "". The ONE way capture files are read — every
  * settle path, the liveness check and the reaper go through it.
  */
+/**
+ * Open a capture for reading only if it is a regular file: without following
+ * a final link, and without waiting for a writer if it is a FIFO (a plain
+ * open of a FIFO blocks the whole server until something opens its other
+ * end). Throws on anything else, so callers' catch treats it as unreadable.
+ * Windows has neither flag, so the type is also checked before opening: there
+ * the open would follow a link (to a UNC path, say) before any check ran.
+ */
+export function openCapture(path: string): number {
+  if (!lstatSync(path).isFile()) throw new Error(`${path} is not a regular file`);
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+  return fd;
+}
+
 export function readCaptureTail(path: string | null | undefined, maxBytes: number = OUTPUT_READ_LIMIT_BYTES): string {
   if (!path) return "";
   let fd: number | null = null;
   try {
-    fd = openSync(path, "r");
+    fd = openCapture(path);
     const size = fstatSync(fd).size;
     if (size <= maxBytes) return readFileSync(fd, "utf-8");
     const buf = Buffer.alloc(maxBytes);
@@ -302,7 +322,7 @@ export function readCaptureHead(path: string | null | undefined, maxBytes = 256 
   if (!path) return "";
   let fd: number | null = null;
   try {
-    fd = openSync(path, "r");
+    fd = openCapture(path);
     const buf = Buffer.alloc(maxBytes);
     const n = readSync(fd, buf, 0, maxBytes, 0);
     return buf.subarray(0, n).toString("utf-8");

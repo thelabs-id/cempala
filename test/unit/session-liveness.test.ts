@@ -9,7 +9,7 @@ import { describe, test, expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { withEnv } from "./_helpers.ts";
+import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { dispatch } from "../../src/tools/dispatch.ts";
 import { continueTask } from "../../src/tools/continue-task.ts";
@@ -65,6 +65,27 @@ async function until(cond: () => boolean, ms = 10_000) {
 }
 
 describe("continue_task and an agent that outlives its settled row", () => {
+  test("before its start token is recorded, a live run this server holds still keeps the session busy", withEnv(async (env) => {
+    const { cfg, cwd, hold, pidFile, cleanup } = setup(env.cfg);
+    try {
+      const first = await dispatch(env.db, cfg, { target_agent: "codex", prompt: "start", cwd, wait_seconds: 20 });
+      if (!first.ok || first.data.status !== "completed") throw new Error(JSON.stringify(first));
+      writeFileSync(hold, "");
+      rmSync(pidFile, { force: true });
+      const second = await continueTask(env.db, cfg, { task_id: first.data.task_id, prompt: "next", wait_seconds: 1 });
+      if (!second.ok) throw new Error(JSON.stringify(second));
+      await until(() => existsSync(pidFile));
+      await until(() => { const c = checkTask(env.db, { task_id: second.data.task_id }); return c.ok && c.data.status === "completed"; });
+      // As if the background identity lookup had not landed yet (it takes a
+      // PowerShell start on Windows, seconds under load).
+      await Bun.sleep(3_000);
+      env.db.run(`UPDATE tasks SET pid_start_token = NULL, agent_pid = NULL, agent_pid_token = NULL WHERE id = ?`, [second.data.task_id]);
+
+      const third = await continueTask(env.db, cfg, { task_id: second.data.task_id, prompt: "again", wait_seconds: 20 });
+      expect(!third.ok && third.code).toBe("session_busy");
+    } finally { rmSync(hold, { force: true }); cleanup(); }
+  }), 60_000);
+
   test("settled by check_task from its final event while alive: session_busy until it exits", withEnv(async (env) => {
     const { cfg, cwd, hold, pidFile, cleanup } = setup(env.cfg);
     try {
@@ -237,7 +258,7 @@ describe("what a continuation decides after its liveness probe", () => {
     } finally { rmSync(outside, { recursive: true, force: true }); cleanup(); }
   }), 60_000);
 
-  test.skipIf(!POSIX)("a directory symlink retargeted during the probe: the run goes where it points now", withEnv(async (env) => {
+  test.skipIf(!POSIX || !CAN_SYMLINK)("a directory symlink retargeted during the probe: the run goes where it points now", withEnv(async (env) => {
     const { cfg, cwd, cleanup } = setup(env.cfg);
     try {
       const a = join(cwd, "a"), b = join(cwd, "b"), link = join(cwd, "link");

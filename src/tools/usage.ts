@@ -27,6 +27,15 @@
 //                  `total_cost_usd`, `num_turns`;
 //   - opencode:    every `step_finish` event's `part.tokens` and `part.cost`, summed;
 //   - antigravity: the result object's `usage`, `num_turns`.
+//
+// Resumed sessions: Codex and Claude report usage for the WHOLE session so
+// far, not for the run (measured on real resumes: Codex's turn.completed and
+// Claude's modelUsage and total_cost_usd both grow by the earlier turns). So
+// a continuation's own usage is its report minus its parent's: each Codex or
+// Claude row stores the report as `session_total`, and a continuation
+// subtracts its parent's. Where the parent's total is unknown, the usage is
+// marked `cumulative: true` rather than passed off as the run's own. Turn
+// counts are left as reported.
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -52,7 +61,22 @@ export interface TaskUsage {
    * more: this answer is not stored, and is read again next time.
    */
   provisional?: boolean;
+  /**
+   * For an agent that reports a session's running total (Codex, Claude):
+   * the total as reported, which a continuation of this session subtracts.
+   */
+  session_total?: SessionTotal;
+  /**
+   * True when this run continues a session whose earlier usage could not be
+   * subtracted, so the counts include the turns before it.
+   */
+  cumulative?: boolean;
 }
+
+type SessionTotal = Pick<TaskUsage, "input_tokens" | "cache_read_tokens" | "cache_write_tokens" | "output_tokens" | "reasoning_tokens" | "cost_usd">;
+const TOTAL_KEYS = ["input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens", "cost_usd"] as const;
+/** The agents whose reports are a session's running total. */
+const CUMULATIVE_AGENTS = new Set(["codex", "claude"]);
 
 /** Most model names kept, and the longest; the rest is the agent's text. */
 const MAX_MODELS = 10;
@@ -288,9 +312,9 @@ const QUIET_BEFORE_FINAL_MS = LAUNCHER_SILENCE_MS;
  * it may still be working. A pid that is alive may be a reused one; that
  * only keeps the answer provisional, erring toward reading again.
  */
-export function collectUsage(db: DB, taskId: string, now: number = Date.now()): UsageCollection {
-  const row = db.get<{ status: string; assigned_to: string | null; output_file: string | null; usage: string | null; pid: number | null; pid_is_agent: number | null; agent_pid: number | null; usage_pending: number | null; started_at: number | null; completed_at: number | null }>(
-    `SELECT status, assigned_to, output_file, usage, pid, pid_is_agent, agent_pid, usage_pending, started_at, completed_at FROM tasks WHERE id = ?`, [taskId]);
+export function collectUsage(db: DB, taskId: string, now: number = Date.now(), depth = 0): UsageCollection {
+  const row = db.get<{ status: string; assigned_to: string | null; output_file: string | null; usage: string | null; pid: number | null; pid_is_agent: number | null; agent_pid: number | null; usage_pending: number | null; started_at: number | null; completed_at: number | null; parent_task_id: string | null }>(
+    `SELECT status, assigned_to, output_file, usage, pid, pid_is_agent, agent_pid, usage_pending, started_at, completed_at, parent_task_id FROM tasks WHERE id = ?`, [taskId]);
   if (!row) return { state: "none" };
   if (row.usage !== null) return { state: "final", usage: storedUsage(row.usage) };
   if (row.status !== "completed" && row.status !== "failed") return { state: "none" };
@@ -307,14 +331,32 @@ export function collectUsage(db: DB, taskId: string, now: number = Date.now()): 
   const anchor = row.started_at ?? row.completed_at;
   const recentStart = anchor !== null && now - anchor < QUIET_BEFORE_FINAL_MS;
   const mayRun = alive || (launcherOnly && (recentStart || writtenWithin(row.output_file, now, QUIET_BEFORE_FINAL_MS)));
+  // While the run may still be going, the answer is read again on every
+  // call (check_task polls): an unchanged capture is not read again — up to
+  // USAGE_READ_BYTES each time — when its size and time are the same.
+  const key = mayRun ? captureKey(row.output_file) : null;
+  if (key !== null) {
+    const hit = provisionalCache.get(taskId);
+    if (hit && hit.key === key) return { state: "provisional", usage: hit.usage };
+  } else {
+    provisionalCache.delete(taskId);
+  }
   const cap = readCapture(row.output_file);
   if (!cap) {
     if (mayRun) return { state: "provisional", usage: null };
     return existsAt(row.output_file) ? { state: "unreadable" } : { state: "none" };
   }
-  const u = parseUsage(row.assigned_to, cap.text, { whole: !cap.partial });
-  if (u && cap.partial) u.partial = true;
-  if (mayRun) return { state: "provisional", usage: u ? { ...u, provisional: true } : null };
+  const reported = parseUsage(row.assigned_to, cap.text, { whole: !cap.partial });
+  if (reported && cap.partial) reported.partial = true;
+  const u = reported && CUMULATIVE_AGENTS.has(row.assigned_to) ? ownShare(db, reported, predecessorOf(db, taskId, row.parent_task_id), depth) : reported;
+  if (mayRun) {
+    const usage = u ? { ...u, provisional: true } : null;
+    if (key !== null) {
+      if (provisionalCache.size >= 256) provisionalCache.clear();
+      provisionalCache.set(taskId, { key, usage });
+    }
+    return { state: "provisional", usage };
+  }
   // First writer wins; a concurrent reader computed the same thing.
   db.run(`UPDATE tasks SET usage = ? WHERE id = ? AND usage IS NULL`, [JSON.stringify(u), taskId]);
   return { state: "final", usage: storedUsage(db.get<{ usage: string | null }>(`SELECT usage FROM tasks WHERE id = ?`, [taskId])?.usage ?? null) };
@@ -323,7 +365,96 @@ export function collectUsage(db: DB, taskId: string, now: number = Date.now()): 
 /** The task's usage (see collectUsage): stored, provisional, or null. */
 export function recordUsage(db: DB, taskId: string): TaskUsage | null {
   const c = collectUsage(db, taskId);
-  return c.state === "final" || c.state === "provisional" ? c.usage : null;
+  return c.state === "final" || c.state === "provisional" ? publicUsage(c.usage) : null;
+}
+
+/** Usage as reported to a caller: without the bookkeeping total. */
+export function publicUsage(u: TaskUsage | null): TaskUsage | null {
+  if (!u || u.session_total === undefined) return u;
+  const { session_total: _total, ...rest } = u;
+  return rest;
+}
+
+/**
+ * A run's own share of a session's running total: the report minus the
+ * parent's total (collected first if it has not been yet). The report is
+ * kept as this row's session_total for its own continuations.
+ */
+function ownShare(db: DB, reported: TaskUsage, parentId: string | null, depth: number): TaskUsage {
+  const total: SessionTotal = Object.fromEntries(TOTAL_KEYS.map((k) => [k, reported[k]])) as SessionTotal;
+  const u: TaskUsage = { ...reported, session_total: total };
+  if (parentId === null) return u; // the session's first run: the total is its own
+  const before = parentTotal(db, parentId, depth);
+  if (before === null) return { ...u, cumulative: true };
+  let unmatched = false;
+  for (const k of TOTAL_KEYS) {
+    const now = reported[k];
+    const prev = before[k];
+    if (now === null) continue;
+    // A total that went DOWN is not a running total after all, and a counter
+    // the earlier run did not report has no baseline: either way the report
+    // stands, and is labelled as including earlier turns.
+    if (prev === null || now < prev) { unmatched = true; continue; }
+    u[k] = k === "cost_usd" ? Math.round((now - prev) * 1e9) / 1e9 : now - prev;
+  }
+  return unmatched ? { ...u, cumulative: true } : u;
+}
+
+/**
+ * The run whose total this one's report continues from: the session's most
+ * recent run that finished before this one started. Not simply the parent:
+ * continue_task may resume an OLDER task of the session (C after B, both
+ * from A), and the agent's running total then already includes B's turns.
+ * A failed launch (no pid) ran no agent, so it is skipped. Without a session
+ * id to go by, the parent.
+ */
+function predecessorOf(db: DB, taskId: string, parentId: string | null): string | null {
+  if (parentId === null) return null;
+  const me = db.get<{ session: string | null; started: number | null }>(
+    `SELECT agent_session_id AS session, started_at AS started FROM tasks WHERE id = ?`, [taskId]);
+  if (me?.session && me.started != null) {
+    const p = db.get<{ id: string }>(
+      `SELECT id FROM tasks
+        WHERE agent_session_id = ? AND id != ? AND pid IS NOT NULL AND completed_at IS NOT NULL AND completed_at <= ?
+        ORDER BY completed_at DESC LIMIT 1`, [me.session, taskId, me.started]);
+    if (p != null) return p.id;
+  }
+  return parentId;
+}
+
+/**
+ * The session total an earlier run reported, or null if it cannot be known.
+ * At most a few runs back: each step may read a capture, and the reaper
+ * budgets its reads per pass. Usage is collected before retention deletes a
+ * capture, so a chain's earlier totals are normally stored already.
+ */
+const MAX_TOTAL_HOPS = 3;
+function parentTotal(db: DB, parentId: string, depth: number): SessionTotal | null {
+  if (depth >= MAX_TOTAL_HOPS) return null;
+  const parent = db.get<{ parent_task_id: string | null }>(`SELECT parent_task_id FROM tasks WHERE id = ?`, [parentId]);
+  if (parent == null) return null;
+  const c = collectUsage(db, parentId, Date.now(), depth + 1);
+  // A provisional parent counts too: a continuation starts only once the
+  // session's earlier run is over (the session lock), so its report is
+  // complete even while a Windows launcher keeps it from being final.
+  if ((c.state !== "final" && c.state !== "provisional") || !c.usage) return null;
+  if (c.usage.session_total) return c.usage.session_total;
+  // Stored before session totals were kept: a session's first run reported
+  // only its own turns, so its usage is the total. Any later run's is not.
+  if (parent.parent_task_id === null && !c.usage.cumulative) {
+    return Object.fromEntries(TOTAL_KEYS.map((k) => [k, c.usage![k]])) as SessionTotal;
+  }
+  return null;
+}
+
+/** The last provisional answer per task, with the capture state it was read from. */
+const provisionalCache = new Map<string, { key: string; usage: TaskUsage | null }>();
+
+function captureKey(path: string): string | null {
+  try {
+    const parts = [path, `${path}.err`].map((p) => { try { const st = lstatSync(p); return `${st.size}:${st.mtimeMs}`; } catch { return "-"; } });
+    return parts.join("|");
+  } catch { return null; }
 }
 
 function writtenWithin(path: string, now: number, ms: number): boolean {

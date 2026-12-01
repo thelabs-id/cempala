@@ -7,7 +7,7 @@
 import { describe, test, expect } from "bun:test";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { withEnv } from "./_helpers.ts";
+import { withEnv, CAN_SYMLINK } from "./_helpers.ts";
 import type { AppConfig } from "../../src/config.ts";
 import { parseUsage, recordUsage, setUsageCaptureRoot } from "../../src/tools/usage.ts";
 import { dispatch } from "../../src/tools/dispatch.ts";
@@ -164,6 +164,91 @@ describe("recording usage: when, and what is trusted", () => {
     expect(u?.provisional).toBeUndefined();
   }));
 
+  test("a continuation's usage is its own share: the session's running total minus its parent's", withEnv(async (env) => {
+    // Codex and Claude report a resumed session's WHOLE usage so far
+    // (measured on real resumes), so the raw report counts the parent's
+    // turns again.
+    const turn = (input: number, cached: number, output: number) =>
+      j({ type: "turn.completed", usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output, reasoning_output_tokens: 0 } });
+    const claudeResult = (cost: number, output: number, cacheWrite: number) => j({
+      type: "result", result: "ok", total_cost_usd: cost, num_turns: 1,
+      usage: { input_tokens: 2, output_tokens: 3 },
+      modelUsage: { "claude-opus-5": { inputTokens: 2 + output, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: cacheWrite } },
+    });
+    const files: Record<string, string> = {
+      c1: turn(19892, 15488, 5), c2: turn(39801, 35328, 10), c3: turn(60000, 55000, 16),
+      k1: claudeResult(0.275, 3, 34368), k2: claudeResult(0.2956, 6, 36110),
+      orphan: turn(39801, 35328, 10),
+    };
+    for (const [id, text] of Object.entries(files)) writeFileSync(join(env.dir, `${id}.log`), text);
+    const add = (id: string, agent: string, parent: string | null) => env.db.run(
+      `INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, output_file, parent_task_id)
+       VALUES (?, 'x', ?, '/w', 'completed', 'dispatch', 1, 2, ?, ?)`, [id, agent, join(env.dir, `${id}.log`), parent]);
+    add("c1", "codex", null); add("c2", "codex", "c1"); add("c3", "codex", "c2");
+    add("k1", "claude", null); add("k2", "claude", "k1");
+    // A continuation whose parent's usage cannot be known (no capture).
+    env.db.run(`INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at)
+                VALUES ('gone', 'x', 'codex', '/w', 'completed', 'dispatch', 1, 2)`);
+    env.db.run(`INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, output_file, parent_task_id)
+                VALUES ('gone2', 'x', 'codex', '/w', 'completed', 'dispatch', 1, 2, NULL, 'gone')`);
+    add("orphan", "codex", "gone2");
+
+    // Collected newest first: each collects its parent on the way.
+    const c3 = recordUsage(env.db, "c3")!;
+    expect(c3).toMatchObject({ input_tokens: 5000 - 4473, cache_read_tokens: 55000 - 35328, output_tokens: 6 });
+    expect(c3.cumulative).toBeUndefined();
+    expect("session_total" in c3).toBe(false);
+    expect(recordUsage(env.db, "c2")).toMatchObject({ input_tokens: 4473 - 4404, cache_read_tokens: 35328 - 15488, output_tokens: 5 });
+    expect(recordUsage(env.db, "c1")).toMatchObject({ input_tokens: 4404, cache_read_tokens: 15488, output_tokens: 5 });
+
+    const k2 = recordUsage(env.db, "k2")!;
+    expect(k2.output_tokens).toBe(3);
+    expect(k2.cache_write_tokens).toBe(36110 - 34368);
+    expect(k2.cost_usd).toBeCloseTo(0.0206, 9);
+
+    const orphan = recordUsage(env.db, "orphan")!;
+    expect(orphan.cumulative).toBe(true);
+    expect(orphan.output_tokens).toBe(10);
+    // list_tasks shows the same, without the bookkeeping total.
+    const listed = listTasks(env.db, { limit: 50 });
+    if (!listed.ok) throw new Error(JSON.stringify(listed));
+    const row = listed.data.tasks.find((t: { task_id?: string; id?: string }) => (t.task_id ?? t.id) === "c3") as { usage: Record<string, unknown> } | undefined;
+    expect(row?.usage).toMatchObject({ output_tokens: 6 });
+    expect(row && "session_total" in row.usage).toBe(false);
+  }));
+
+  test("resuming an older task of the session subtracts the run just before it, not the task it names", withEnv(async (env) => {
+    const turn = (input: number, cached: number, output: number) =>
+      j({ type: "turn.completed", usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output, reasoning_output_tokens: 0 } });
+    // A, then B resumes A, then C resumes A too: the thread's running total
+    // at C already includes B's turn.
+    const runs: [string, string | null, number, number, string][] = [
+      ["A", null, 10, 20, turn(100, 0, 10)],
+      ["B", "A", 30, 40, turn(250, 0, 25)],
+      ["C", "A", 50, 60, turn(400, 0, 33)],
+    ];
+    for (const [id, parent, started, completed, text] of runs) {
+      const out = join(env.dir, `${id}.log`);
+      writeFileSync(out, text);
+      env.db.run(
+        `INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, started_at, completed_at, output_file, parent_task_id, agent_session_id, pid)
+         VALUES (?, 'x', 'codex', '/w', 'completed', 'dispatch', 1, ?, ?, ?, ?, 'thread-S', 999999)`,
+        [id, started, completed, out, parent]);
+    }
+    expect(recordUsage(env.db, "C")).toMatchObject({ input_tokens: 150, output_tokens: 8 });
+    expect(recordUsage(env.db, "B")).toMatchObject({ input_tokens: 150, output_tokens: 15 });
+    expect(recordUsage(env.db, "C")!.cumulative).toBeUndefined();
+
+    // A counter the earlier run did not report has no baseline: labelled.
+    const out = join(env.dir, "D.log");
+    writeFileSync(out, j({ type: "turn.completed", usage: { input_tokens: 500, cached_input_tokens: 0, output_tokens: 40, reasoning_output_tokens: 7 } }));
+    writeFileSync(join(env.dir, "P.log"), j({ type: "turn.completed", usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } }));
+    env.db.run(`INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, output_file) VALUES ('P', 'x', 'codex', '/w', 'completed', 'dispatch', 1, 2, ?)`, [join(env.dir, "P.log")]);
+    env.db.run(`INSERT INTO tasks(id, description, assigned_to, cwd, status, via, created_at, completed_at, output_file, parent_task_id) VALUES ('D', 'x', 'codex', '/w', 'completed', 'dispatch', 1, 2, ?, 'P')`, [out]);
+    const d = recordUsage(env.db, "D")!;
+    expect(d).toMatchObject({ input_tokens: 400, output_tokens: 30, reasoning_tokens: 7, cumulative: true });
+  }));
+
   test("a finished capture that reported nothing is remembered, not read again", withEnv(async (env) => {
     const out = join(env.dir, "quiet.log");
     writeFileSync(out, j({ result: "nothing" }));
@@ -176,7 +261,7 @@ describe("recording usage: when, and what is trusted", () => {
     expect(recordUsage(env.db, "q")).toBeNull();
   }));
 
-  test.skipIf(process.platform === "win32")("a capture replaced by a FIFO or a link is not read", withEnv(async (env) => {
+  test.skipIf(process.platform === "win32" || !CAN_SYMLINK)("a capture replaced by a FIFO or a link is not read", withEnv(async (env) => {
     const fifo = join(env.dir, "fifo.log");
     Bun.spawnSync({ cmd: ["mkfifo", fifo] });
     const target = join(env.dir, "elsewhere.log");
@@ -243,7 +328,7 @@ describe("finality of a run that only its launcher identified", () => {
 });
 
 describe("captures are read only from the output directory", () => {
-  test("outside it, directly or through a linked parent directory, nothing is read", withEnv(async (env) => {
+  test.skipIf(!CAN_SYMLINK)("outside it, directly or through a linked parent directory, nothing is read", withEnv(async (env) => {
     const root = join(env.dir, "outputs");
     const outside = join(env.dir, "elsewhere");
     mkdirSync(root, { recursive: true });

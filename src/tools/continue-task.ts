@@ -101,7 +101,7 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
 
   // The session id: recorded on the row, or read from the run's output (the
   // head, where Codex prints it; the tail, where the others do).
-  let sessionId = parent.agent_session_id;
+  let sessionId = parent.agent_session_id ?? launchFailedSession(db, parent.id);
   if (!sessionId && parent.output_file) {
     sessionId = extractAgentSessionId(agent, readCaptureHead(parent.output_file))
       ?? extractAgentSessionId(agent, readCaptureTail(parent.output_file));
@@ -234,4 +234,28 @@ export async function continueTask(db: DB, cfg: AppConfig, input: ContinueTaskIn
   }, { resumeSessionId: sessionId, parentTaskId: parent.id, ...(wt ? { worktree: wt } : {}) }, extras);
   if (!r.ok) return r;
   return { ok: true, data: { ...r.data, parent_task_id: parent.id } };
+}
+
+/**
+ * The session of a continuation whose launch failed. Such a row ran no
+ * agent, so it keeps no session id of its own (cleared, so that an older
+ * cempala, which reads read-only from the enforcement a failed launch no
+ * longer records, cannot resume the session through it able to write). By
+ * construction its session is its parent's: this build follows the parent
+ * chain, and the row's policy columns carry its limits.
+ */
+function launchFailedSession(db: DB, id: string): string | null {
+  let at: string | null = id;
+  for (let hops = 0; at !== null && hops < 50; hops++) {
+    const row: { parent: string | null; session: string | null; failedLaunch: number } | undefined = db.get(
+      `SELECT parent_task_id AS parent, agent_session_id AS session,
+              (status = 'failed' AND pid IS NULL AND exit_code = -1) AS failedLaunch
+         FROM tasks WHERE id = ?`, [at]);
+    if (row == null) return null;
+    if (hops > 0 && row.session) return row.session;
+    // Only a failed launch hands its question up the chain.
+    if (!row.failedLaunch) return null;
+    at = row.parent;
+  }
+  return null;
 }

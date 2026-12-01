@@ -23,6 +23,26 @@ An agent can call `approve_path` itself today. Only the tool description and the
 
 ## Later
 
+### Check for Windows junctions before git lists untracked files
+`diff_worktree` and `review` refuse a read (`link_in_worktree`) when a directory junction sits above a file they would cover, because git for Windows reads through junctions. The check of untracked paths runs on git's own listing, though, and `git ls-files --others` has already walked into the junction to produce it. Nothing from beyond the junction is returned, but a junction to a large folder (`C:\`) makes the call slow, until git's 60-second timeout ends it. The same holds for a junction to an empty or ignored folder, which is never reported at all.
+
+- Before running `ls-files --others` on Windows, walk the non-ignored directories under the read root for junctions and refuse first. Use `git check-ignore` in batches to prune ignored folders, so pnpm's junction-heavy `node_modules` does not trigger it.
+- Code: `linkAbove` and `changesWith` in `src/tools/diff-worktree.ts`.
+
+### Small follow-ups from the 0.9.0 review
+- **Sparse checkout and hidden deletions.** In a sparse checkout (`core.sparseCheckout`), `diff_worktree` treats every missing `skip-worktree` file as not checked out. A file the sparse rules include normally has no such flag, so this matters only if someone sets the flag by hand on an included file and then deletes it. To close it, ask git which paths the sparse rules include rather than reading the flag.
+- **Reaper read budget and continuation usage.** Collecting a continuation's usage can read up to three earlier captures, to find the session total it subtracts (`MAX_TOTAL_HOPS`). The reaper charges only the current capture against its 64 MiB per-pass budget. Earlier runs' usage is normally stored before their captures are pruned, so this is rare. To close it, pass the budget into `collectUsage`.
+- Code: `unhideFlaggedEntries` in `src/tools/diff-worktree.ts`; `parentTotal` in `src/tools/usage.ts` and `pruneOutputs` in `src/reaper.ts`.
+
+### Save the session ID when a run finishes
+`continue_task` gets the agent's session ID from the run's output file, and only the first time a continuation is asked for. It then stores it on the row. If output retention deletes the capture file before anyone continues the task, the ID is gone and the finished task can never be resumed (`not_resumable`).
+
+- Extract and validate the session ID (`extractAgentSessionId`, `isSafeSessionId`) when the run settles, and store it in `agent_session_id` while the capture file is certain to exist.
+- Keep the lazy read in `continue_task` as a fallback for rows settled by older builds.
+- Also validate before storing in that fallback. Today it writes the ID to the row before `isSafeSessionId` checks it.
+- Test: settle a run, prune its output, then continue it.
+- Code: `continue-task.ts` (the lazy read), the settle paths in `dispatch.ts` and `agent-output.ts`.
+
 ### Treat new OpenCode major versions as unverified
 `openCodeRuntimeForVersion` treats any major version from 2 up as verified: the policy applies, `--standalone` is passed, and read-only is vouched for. An OpenCode 3.x would get those claims without anyone having measured them, and 2.x already changed how the policy is read.
 
