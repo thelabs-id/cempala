@@ -70,10 +70,12 @@ export interface CreateTaskInput {
  */
 export type TaskDelivery =
   /**
-   * The assignee was started. Paired with `running` while it works, and
-   * with `failed` or `completed` when the run settled before this call
-   * returned — all three are deliveries that happened, and none is a task
-   * still waiting to be picked up.
+   * The assignee's launch was attempted. Paired with `running` while it
+   * works, and with `failed` or `completed` when the run settled before
+   * this call returned — none is a task still waiting to be picked up. A
+   * `failed` or `completed` one may never have started an agent at all
+   * (the launch threw, or the row was settled first); `network_enforcement`
+   * is then null.
    */
   | {
       delivery: "dispatched";
@@ -84,9 +86,11 @@ export type TaskDelivery =
        * an agent without saying what restriction it runs under is exactly
        * the silence `not_enforceable` exists to break. Antigravity cannot
        * enforce "no network" at all, and a caller assigning work to it
-       * must be able to see that.
+       * must be able to see that. Null only with `failed` or `completed`
+       * when no agent started for the row — the launch threw, or the row
+       * was settled first: no process for any restriction to apply to.
        */
-      network_enforcement: NetworkEnforcement;
+      network_enforcement: NetworkEnforcement | null;
     }
   /** Recorded only. `reason` says why nothing was started. */
   | {
@@ -421,8 +425,8 @@ export async function createTask(
   // that finished fast, and reporting that as "dispatched", with a
   // network_enforcement for a process that never existed, would be the
   // invention every branch below exists to avoid.
-  const row = db.get<{ status: string; result: string | null; started_at: number | null }>(
-    `SELECT status, result, started_at FROM tasks WHERE id = ?`, [id],
+  const row = db.get<{ status: string; result: string | null; started_at: number | null; network_enforcement: NetworkEnforcement | null }>(
+    `SELECT status, result, started_at, network_enforcement FROM tasks WHERE id = ?`, [id],
   );
   const launched = row?.started_at !== null && row?.started_at !== undefined;
 
@@ -453,7 +457,8 @@ export async function createTask(
       ok: true,
       data: {
         status: "failed", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "dispatched",
-        detail: row.result ?? undefined, network_enforcement: executable.network_enforcement,
+        // As stored: null when the launch threw and no agent ever ran.
+        detail: row.result ?? undefined, network_enforcement: row.network_enforcement,
       },
     };
   }
@@ -487,7 +492,8 @@ export async function createTask(
       ok: true,
       data: {
         status: "completed", task_id: id, cwd: validatedCwd, worktree: worktreeInfo, delivery: "dispatched",
-        detail: row.result ?? undefined, network_enforcement: executable.network_enforcement,
+        // As stored: null when the row was settled before any agent started.
+        detail: row.result ?? undefined, network_enforcement: row.network_enforcement,
       },
     };
   }
