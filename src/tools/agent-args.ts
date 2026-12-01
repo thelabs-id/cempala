@@ -647,6 +647,8 @@ export function openCodeRuntimeForVersion(versionOutput: string): OpenCodeRuntim
   // blocked writes, and with webfetch denied it never called webfetch —
   // and the read-only allowlist read a file and could not create one.
   if (major === 1) return { policy: "applies", standalone: false, readOnlyVerified: true };
+  // Follow-up (ROADMAP.md): `>= 2` vouches for majors nobody measured; only
+  // measured majors should be verified, the rest treated as unreadable.
   if (major >= 2) return { policy: "applies", standalone: true, readOnlyVerified: true };
   // Unreadable: no flag we cannot vouch for, and no claim we cannot back.
   return { policy: "ignored", standalone: false, readOnlyVerified: false };

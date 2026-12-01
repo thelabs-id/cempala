@@ -120,6 +120,10 @@ const KNOWN_FILTER_COMMANDS = new Set(["git-lfs clean -- %f", "git-lfs smudge --
  * system) config are left alone, and so is a repository-local git-lfs
  * driver set to git-lfs's own commands, which `git lfs install --local`
  * writes.
+ *
+ * Follow-up (ROADMAP.md): reads use the stricter `noFiltersEnv` scan, which
+ * matches driver names byte-exactly. Check whether this one misses any
+ * (non-UTF-8 names), and move worktree add/remove onto it if so.
  */
 async function repoFilterOverrides(dir: string): Promise<string[]> {
   const exe = resolveExecutable("git");
