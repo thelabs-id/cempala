@@ -314,6 +314,15 @@ The match is deliberately narrow, and only fires on that explicit did-nothing st
 
 If you want Antigravity dispatches to run shell commands, add an allow-rule under `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Cempala will **not** pass `--dangerously-skip-permissions` to get around this — it's on the FR-14 forbidden list, and a `config.toml` that tries to add it is rejected at load time. Which tool agy reaches for isn't always predictable, so a prompt phrased toward file edits ("create the file at …") tends to work where one phrased toward the shell ("run a command to …") gets denied.
 
+### Known gaps
+
+These are known and planned; [ROADMAP.md](ROADMAP.md) has the details.
+
+- **`approve_path` relies on the calling agent asking you first.** Nothing in the code checks that a person confirmed the path, and an agent Cempala started can call it too. Moving approval to a command only you run is planned.
+- **Worktree create and remove use an older git filter check** than `diff_worktree`'s reads. It covers the repository's own config, but may miss unusual driver names. Bringing them in line is planned.
+- **A new OpenCode major version is assumed to behave like 2.x.** Its policy and read-only enforcement are reported as measured, though only 1.x and 2.x were. Treating unmeasured majors as unverified is planned.
+- **`review` refuses some repository layouts.** These are a git directory or object store inside the checkout.
+
 ## Configuration
 
 `~/.cempala/config.toml`:
@@ -366,6 +375,8 @@ For safety, `sandbox_args` and `permission_args` are accepted only for backward-
 The dispatch agent ids are `codex`, `claude`, `antigravity` (binary: `agy`) and `opencode` (binary: `opencode`). Those are the names you pass as `target_agent`; executable names stay in `exec_command`.
 
 ## Development
+
+Planned work and open follow-ups are in [ROADMAP.md](ROADMAP.md).
 
 ```sh
 bun install

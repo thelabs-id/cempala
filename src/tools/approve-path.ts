@@ -5,6 +5,10 @@
 // the denylist (FR-11a) first — a denylisted path can never be approved,
 // even by explicit request. On success, upserts a row into approved_paths.
 // Idempotent: approving an already-approved path is a no-op success.
+//
+// Known gap (ROADMAP.md): the human's confirmation is asked for in the tool
+// description only; nothing here verifies it, and a nested agent can call
+// this too. Planned: approval through a CLI command only a person runs.
 
 import type { DB } from "../db/client.ts";
 import type { AppConfig } from "../config.ts";
