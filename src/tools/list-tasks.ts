@@ -13,6 +13,7 @@
 // process has died is check_task's job (and the reaper's), and repeating it
 // here for every row on a page would make a listing do writes.
 
+import { storedUsage, type TaskUsage } from "./usage.ts";
 import type { DB } from "../db/client.ts";
 import type { Result } from "./send-message.ts";
 import { MAX_DESCRIPTION_CHARS } from "./inbox.ts";
@@ -48,6 +49,11 @@ export interface ListedTask {
   created_at: number;
   started_at: number | null;
   completed_at: number | null;
+  /**
+   * As recorded (tools/usage.ts) when the run finished under cempala's
+   * watch, or when it was first collected; null when not recorded (yet).
+   */
+  usage: TaskUsage | null;
 }
 
 export interface ListTasksOutput {
@@ -56,7 +62,7 @@ export interface ListTasksOutput {
   next_cursor?: string;
 }
 
-interface Row extends Omit<ListedTask, "truncated"> {}
+interface Row extends Omit<ListedTask, "truncated" | "usage"> { usage: string | null }
 
 export function listTasks(db: DB, input: ListTasksInput): Result<ListTasksOutput> {
   const where: string[] = [];
@@ -112,7 +118,7 @@ export function listTasks(db: DB, input: ListTasksInput): Result<ListTasksOutput
 
   const sql =
     `SELECT id AS task_id, status, description, created_by, assigned_to, cwd, via,
-            created_at, started_at, completed_at
+            created_at, started_at, completed_at, usage
        FROM tasks
       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY created_at DESC, id DESC
@@ -123,7 +129,7 @@ export function listTasks(db: DB, input: ListTasksInput): Result<ListTasksOutput
 
   const tasks = page.map((r): ListedTask => {
     const clipped = r.description.length > MAX_DESCRIPTION_CHARS;
-    return { ...r, description: clipped ? r.description.slice(0, MAX_DESCRIPTION_CHARS) : r.description, truncated: clipped };
+    return { ...r, description: clipped ? r.description.slice(0, MAX_DESCRIPTION_CHARS) : r.description, truncated: clipped, usage: storedUsage(r.usage) };
   });
   const last = page[page.length - 1];
   return {

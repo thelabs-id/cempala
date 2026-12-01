@@ -29,6 +29,7 @@ import { continueTask } from "./tools/continue-task.ts";
 import { removeTaskWorktree } from "./tools/remove-worktree.ts";
 import { diffWorktree } from "./tools/diff-worktree.ts";
 import { review } from "./tools/review.ts";
+import { setUsageCaptureRoot } from "./tools/usage.ts";
 import { approvePath } from "./tools/approve-path.ts";
 import { summarizeInbox } from "./tools/inbox.ts";
 import { sweepStaleTasks, pruneOutputs, pruneWorktrees } from "./reaper.ts";
@@ -263,6 +264,8 @@ const cfg: AppConfig = loadConfig();
 if (!existsSync(dirname(cfg.server.db_path))) mkdirSync(dirname(cfg.server.db_path), { recursive: true });
 if (!existsSync(cfg.server.output_dir)) mkdirSync(cfg.server.output_dir, { recursive: true });
 const db: DB = openDatabase(cfg.server.db_path);
+// Usage is read only from captures inside the output directory (tools/usage.ts).
+setUsageCaptureRoot(cfg.server.output_dir);
 
 const server = new Server(
   {
@@ -373,7 +376,7 @@ const TOOL_DEFS = [
     },
     required: ["target_agent", "prompt", "cwd"],
   }),
-  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited. Every reply carries elapsed_ms and last_output_at (best-effort modification time of the agent's captured output; it can lag on Windows while the agent holds the file open), so a long run that is working can usually be told from one that has gone quiet; pass tail_lines to also see the last lines it wrote. A completed review carries its parsed review.", {
+  tool("check_task", "Read a task's current status and its full description; reconciles 'running' tasks whose process has exited. Every reply carries elapsed_ms and last_output_at (best-effort modification time of the agent's captured output; it can lag on Windows while the agent holds the file open), so a long run that is working can usually be told from one that has gone quiet; pass tail_lines to also see the last lines it wrote. A finished run carries usage: tokens, and cost and turns where the agent reports them (null = not reported); a completed review carries its parsed review.", {
     type: "object",
     properties: {
       task_id: { type: "string" },

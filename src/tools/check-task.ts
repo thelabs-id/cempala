@@ -11,6 +11,7 @@ import { parseAgentOutput, reconcileOutcome, readCaptureTail, STDERR_READ_LIMIT_
 import { assessTask } from "./task-liveness.ts";
 import type { Result } from "./send-message.ts";
 import { reviewFromResult, type ParsedReview } from "./review-parse.ts";
+import { recordUsage, type TaskUsage } from "./usage.ts";
 
 export interface CheckTaskInput {
   task_id: string;
@@ -92,6 +93,12 @@ export interface CheckTaskOutput {
   review?: ParsedReview | null;
   /** Why `review` is null. */
   review_error?: string;
+  /**
+   * For a finished run: tokens (and cost and turns, where the agent reports
+   * them), as the agent reported them (see tools/usage.ts). Null while
+   * running, and when nothing was reported or the capture is gone.
+   */
+  usage: TaskUsage | null;
 }
 
 /** How long a running row may lack a pid before it is judged as dead. */
@@ -104,7 +111,7 @@ const TASK_COLUMNS =
   "parent_task_id, network_enforcement, task_kind";
 
 /** The row as read: `cancelled_at` becomes the `cancelled` flag; `pid_is_agent` is internal. */
-type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated" | "elapsed_ms" | "last_output_at" | "output_tail" | "review" | "review_error"> & {
+type TaskRow = Omit<CheckTaskOutput, "cancelled" | "terminated" | "elapsed_ms" | "last_output_at" | "output_tail" | "review" | "review_error" | "usage"> & {
   cancelled_at: number | null; terminated_at: number | null; pid_is_agent?: number | null;
 };
 
@@ -117,13 +124,15 @@ export function checkTask(db: DB, input: CheckTaskInput): Result<CheckTaskOutput
     return { ok: false, error: `tail_lines must be a non-negative integer (got ${JSON.stringify(tl)})`, code: "invalid_input" };
   }
   const tailLines = Math.min(tl ?? 0, MAX_TAIL_LINES);
-  const result = checkTaskRow(db, input.task_id);
+  const row = checkTaskRow(db, input.task_id);
+  // Recorded (once) when the run has finished; see tools/usage.ts.
+  const result: Result<CheckTaskOutput> = row.ok ? { ok: true, data: { ...row.data, usage: recordUsage(db, input.task_id) } } : row;
   if (!result.ok || tailLines === 0) return result;
   const tail = outputTail(result.data.output_file, tailLines);
   return tail ? { ok: true, data: { ...result.data, output_tail: tail } } : result;
 }
 
-function checkTaskRow(db: DB, taskId: string): Result<CheckTaskOutput> {
+function checkTaskRow(db: DB, taskId: string): Result<Omit<CheckTaskOutput, "usage">> {
   const input = { task_id: taskId };
   const row = db.get<TaskRow>(
     `SELECT ${TASK_COLUMNS}, pid_is_agent FROM tasks WHERE id = ?`, [input.task_id],
@@ -207,7 +216,7 @@ function checkTaskRow(db: DB, taskId: string): Result<CheckTaskOutput> {
   return { ok: true, data: toOutput(row) };
 }
 
-function toOutput(row: TaskRow): CheckTaskOutput {
+function toOutput(row: TaskRow): Omit<CheckTaskOutput, "usage"> {
   const { pid_is_agent: _internal, cancelled_at, terminated_at, ...data } = row;
   const touched = lastWrite(row.output_file);
   return {

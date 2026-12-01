@@ -16,7 +16,8 @@
 // sweep only ran inside check_task, AC-6 would pass even with no reaper
 // at all (FR-7 reconciles that one task on its own).
 
-import { rmSync, statSync } from "node:fs";
+import { collectUsage, recordUsage, USAGE_READ_BYTES } from "./tools/usage.ts";
+import { lstatSync, rmSync, statSync } from "node:fs";
 import type { DB } from "./db/client.ts";
 import { isInside } from "./security/paths.ts";
 import { pidOrGroupExists } from "./platform/spawn.ts";
@@ -44,6 +45,9 @@ export interface SweepResult {
  */
 export function sweepStaleTasks(db: DB, now: number = Date.now()): SweepResult {
   const cutoff = now - STALE_AFTER_MS;
+  // Usage read while sweeping shares a byte budget per call; whatever is
+  // left over is collected later (check_task, or retention).
+  let usageBudget = USAGE_READ_BUDGET;
   const rows = db.all<{
     id: string;
     status: string;
@@ -115,7 +119,16 @@ export function sweepStaleTasks(db: DB, now: number = Date.now()): SweepResult {
         WHERE id = ? AND status = 'running' AND pid IS ?`,
       [status, result, exitCode, now, r.id, r.pid],
     );
-    if (swept.changes > 0) details.push({ task_id: r.id, old_status: r.status });
+    if (swept.changes > 0) {
+      details.push({ task_id: r.id, old_status: r.status });
+      // Swept because nothing is running any more: its capture is final.
+      let size = 0;
+      try { size = r.output_file ? Math.min(lstatSync(r.output_file).size, USAGE_READ_BYTES) : 0; } catch { /* gone */ }
+      if (size <= usageBudget) {
+        usageBudget -= size;
+        try { recordUsage(db, r.id); } catch { /* housekeeping never fails a call */ }
+      }
+    }
   }
   return { swept: details.length, details };
 }
@@ -163,6 +176,7 @@ export function pruneOutputs(
   );
   setCursor(outputCursors, db, rows.length < OUTPUT_WINDOW ? null : { at: rows[rows.length - 1]!.completed_at, id: rows[rows.length - 1]!.id });
   let pruned = 0;
+  let readBudget = USAGE_READ_BUDGET;
   for (const r of rows) {
     if (pruned >= SWEEP_BATCH) {
       // Not looked at this time: resume from here, not after the window.
@@ -178,6 +192,23 @@ export function pruneOutputs(
     // Coarse on purpose — a reused pid only delays the prune.
     if (r.pid !== null && pidOrGroupExists(r.pid)) continue;
     if (isInside(r.output_file, opts.outputDir)) {
+      // Last chance to read what the run cost: the capture goes now. Only a
+      // capture inside the output directory is read (one recorded under an
+      // earlier output_dir is not ours), within this pass's byte budget, and
+      // it is deleted only once its usage is final — kept for a later pass
+      // when the read failed or the run may still be writing.
+      let size = 0;
+      try { size = Math.min(lstatSync(r.output_file).size, USAGE_READ_BYTES); } catch { /* gone: nothing to read */ }
+      // Over budget: resume from this row next pass (the first read of a
+      // pass always goes ahead, so a pass is never empty).
+      if (size > readBudget && readBudget < USAGE_READ_BUDGET) {
+        setCursor(outputCursors, db, previousOf(rows, r));
+        break;
+      }
+      readBudget -= size;
+      let usage: ReturnType<typeof collectUsage>;
+      try { usage = collectUsage(db, r.id, now); } catch { continue; }
+      if (usage.state === "provisional" || usage.state === "unreadable") continue;
       let allGone = true;
       for (const f of [r.output_file, `${r.output_file}.err`, `${r.output_file}.in`]) {
         try { rmSync(f, { force: true }); } catch { allGone = false; }
@@ -192,6 +223,12 @@ export function pruneOutputs(
   }
   return pruned;
 }
+
+/**
+ * Bytes of captures one retention pass may read for usage before stopping
+ * (it resumes there next time). At least one capture is always read.
+ */
+const USAGE_READ_BUDGET = 64 * 1024 * 1024;
 
 /** Candidates read per output-retention pass (see pruneOutputs). */
 const OUTPUT_WINDOW = SWEEP_BATCH * 40;
